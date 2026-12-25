@@ -54,6 +54,8 @@ pub struct Entry {
     pub total_saving_pct: i64,
     #[serde(rename = "turn_index", skip_serializing_if = "is_zero_i64")]
     pub turn_index: i64,
+    #[serde(rename = "level")]
+    pub level: u8,
 }
 
 fn is_zero_i64(v: &i64) -> bool {

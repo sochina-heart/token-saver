@@ -69,7 +69,8 @@ cat > ~/.config/token-saver/config.json <<'EOF'
   "upstream": "http://127.0.0.1:3425",
   "port": 8082,
   "verbose": false,
-  "dump_dir": ""
+  "dump_dir": "",
+  "level": 2
 }
 EOF
 ```
@@ -124,7 +125,8 @@ journalctl --user -u token-saver.service -f
 
 # 终端 2：确认端口可访问
 curl -s http://127.0.0.1:8081/health
-# {"status":"ok","service":"token-saver","version":"0.1.0","upstream":""}
+# {"status":"ok","service":"token-saver","version":"2026.12.25.22.00.49
+","upstream":"","level":2}
 
 # 把 Codex 的请求指向代理
 eval "$(./target/release/token-saver env --port 8081)"
@@ -163,7 +165,7 @@ diff -u /tmp/token-saver-dump/*.orig.txt /tmp/token-saver-dump/*.comp.txt
 
 ```bash
 tail -n 1 ~/.cache/token-saver/proxy.jsonl | jq \
-  '{path, turn_index, total_original_chars, total_compacted_chars, total_saving_pct, tool: .tool_results[0]}'
+  '{path, turn_index, level, total_original_chars, total_compacted_chars, total_saving_pct, tool: .tool_results[0]}'
 ```
 
 示例输出：
@@ -172,6 +174,7 @@ tail -n 1 ~/.cache/token-saver/proxy.jsonl | jq \
 {
   "path": "/v1/responses",
   "turn_index": 1,
+  "level": 2,
   "total_original_chars": 277,
   "total_compacted_chars": 102,
   "total_saving_pct": 64,
@@ -206,7 +209,8 @@ tail -n 1 ~/.cache/token-saver/proxy.jsonl | jq \
   "upstream": "",
   "port": 8081,
   "verbose": false,
-  "dump_dir": ""
+  "dump_dir": "",
+  "level": 2
 }
 ```
 
@@ -214,11 +218,12 @@ tail -n 1 ~/.cache/token-saver/proxy.jsonl | jq \
 - `port`：代理监听端口，默认 `8081`。
 - `verbose`：打印请求转发日志。
 - `dump_dir`：调试目录，非空时保存每次工具输出的原始内容、压缩后内容和元信息。
+- `level`：压缩级别，`0` 到 `4`，默认 `2`。数字越大保留越少。`0` 全部透传；`1` 使用更宽松的上限；`2` 保持当前默认阈值；`3` 收紧上限，并对未匹配输出做 ANSI / 进度条 / 相邻重复行清理；`4` 在 `3` 的基础上截断未匹配的超长日志。`cat` / `sed` / `nl` / `head` 以及源码 `tail` 在各级都保持透传。
 
 常用 CLI 参数：
 
 ```text
-token-saver [--config PATH] [--port PORT] [--upstream URL] [--verbose] [--dump-compacted DIR]
+token-saver [--config PATH] [--port PORT] [--upstream URL] [--verbose] [--dump-compacted DIR] [--level N]
 token-saver env [--host HOST] [--port PORT] [--config PATH]
 token-saver --version
 ```
@@ -227,18 +232,29 @@ Codex 订阅登录的用户信息会尝试从 `$CODEX_HOME/auth.json`（默认 `
 
 ## 已内置的压缩器
 
-针对 Bash 命令输出：
+针对 Bash 命令输出。code mode 的 `exec` 会先抽出单条 `exec_command` 或可识别的 MCP 远程 shell 命令，再走同一套压缩器。只有单一生产者会压缩；`cd <dir> &&`、环境变量赋值和 `rtk` 前缀可以保留。其余 `;` / `&&` / `||` 复合命令透传。
 
 - `git status`（跳过 `--porcelain` / `-s` 等机器可读格式）
 - `git diff`、`git show`
-- `git log --oneline`（遇到搜索/过滤类参数时不截断）
+- `git log`（`--oneline` 与完整 log；有 `-n` / `--max-count` 时按该上限保留；`--stat` / `-p` / `--patch` 按 diff 规则处理）
 - `git branch`、`git reflog`、`git stash list`
 - `ls`（短列表、`-l`、`-R`）
 - `grep` / `rg`
 - `find`
 - `tree`
+- `mvn` / `mvnw`、`mvnd`、`gradle` / `gradlew`
+- `cargo test` / `build` / `check` / `clippy` / `nextest`
+- `pytest`、`go test` / `go build`
+- JS 测试、前端构建和包安装
+- `make`、`ruff check`、`mypy`、`tsc`、`eslint`、`biome`、`golangci-lint`
+- `pip install`、`uv pip install`、`uv sync`
+- `journalctl`、`systemctl status` / `list-units`、`docker` / `podman`、`ps`、日志型 `tail`
 
-压缩器如果算出的结果比原始输出更长，会放弃改写并原样返回。
+压缩器如果算出的结果比原始输出更长，会放弃改写并原样返回。各级共用同一套匹配和压缩器，只调整保留上限；后续新增命令压缩器按自己的默认上限调用 `Context::limit`，不必改一张全局阈值表。
+
+发行版本号写在仓库根目录的 `VERSION` 文件中，格式为 `YYYY.MM.DD.HH.MM.SS`。`--version` 和 `GET /health` 都使用这个版本号。
+
+尚未实现的 P1 / P2 命令与后续实施顺序见 [docs/requirements-command-coverage.md](docs/requirements-command-coverage.md)。
 
 ## 日志与调试
 

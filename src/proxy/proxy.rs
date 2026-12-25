@@ -13,7 +13,8 @@ use crate::telemetry::{Entry, Logger, ReadRange, ToolResult};
 use super::bash_read_range::parse_bash_read_range;
 use super::codex_auth::{is_codex_subscription_upstream, CodexAuthSource};
 use super::dump::dump_artifact;
-use super::envelope::split_codex_envelope;
+use super::envelope::{compact_mcp_shell_payload, split_codex_envelope};
+use super::exec_js::{extract_exec_command, extract_mcp_command, is_mcp_remote_shell};
 use super::session::turn_index;
 
 pub const ANTHROPIC_API: &str = "https://api.anthropic.com";
@@ -249,6 +250,7 @@ impl Proxy {
             timestamp: now_unix(),
             path: path.to_string(),
             turn_index: turn_index(&req),
+            level: self.cfg.registry.level().get(),
             ..Default::default()
         };
 
@@ -418,7 +420,7 @@ impl Proxy {
                 continue;
             }
             let (header, body, had_envelope) = split_codex_envelope(&raw);
-            let result = self.cfg.registry.compact(&tu.name, &tu.input, &body);
+            let result = compact_tool_output(self, tu, &body);
             let final_out;
             if result.changed {
                 if had_envelope {
@@ -691,6 +693,40 @@ pub(super) fn build_responses_tool_use_map(input: &[Value]) -> HashMap<String, T
     m
 }
 
+fn compact_tool_output(proxy: &Proxy, tu: &ToolUse, body: &str) -> crate::compact::CompactResult {
+    if tu.input.get("mcp_shell").and_then(Value::as_bool) == Some(true) {
+        let mut inner_name = "passthrough".to_string();
+        let compacted = compact_mcp_shell_payload(body, |inner| {
+            let result = proxy.cfg.registry.compact(&tu.name, &tu.input, inner);
+            inner_name = result.compactor_name;
+            result.output
+        });
+        let changed = compacted != body;
+        return crate::compact::CompactResult {
+            output: compacted,
+            compactor_name: if changed {
+                inner_name
+            } else {
+                "passthrough".to_string()
+            },
+            changed,
+        };
+    }
+    proxy.cfg.registry.compact(&tu.name, &tu.input, body)
+}
+
+fn bash_tool_use(cmd: String, mcp_shell: bool) -> ToolUse {
+    let mut input = ToolInput::new();
+    input.insert("command".to_string(), Value::String(cmd));
+    if mcp_shell {
+        input.insert("mcp_shell".to_string(), Value::Bool(true));
+    }
+    ToolUse {
+        name: "Bash".to_string(),
+        input,
+    }
+}
+
 pub(super) fn normalize_responses_tool_use(
     name: &str,
     arguments: &str,
@@ -702,10 +738,18 @@ pub(super) fn normalize_responses_tool_use(
             if cmd.is_empty() {
                 cmd = input_text.to_string();
             }
+            bash_tool_use(cmd, false)
+        }
+        "exec" => {
+            if let Some(extracted) = extract_exec_command(input_text) {
+                return bash_tool_use(extracted.command, extracted.mcp_shell);
+            }
             let mut input = ToolInput::new();
-            input.insert("command".to_string(), Value::String(cmd));
+            if !input_text.is_empty() {
+                input.insert("input".to_string(), Value::String(input_text.to_string()));
+            }
             ToolUse {
-                name: "Bash".to_string(),
+                name: name.to_string(),
                 input,
             }
         }
@@ -730,6 +774,19 @@ pub(super) fn normalize_responses_tool_use(
             );
             ToolUse {
                 name: "Grep".to_string(),
+                input,
+            }
+        }
+        other if is_mcp_remote_shell(other) => {
+            if let Some(cmd) = extract_mcp_command(arguments, input_text) {
+                return bash_tool_use(cmd, true);
+            }
+            let mut input = ToolInput::new();
+            if !input_text.is_empty() {
+                input.insert("input".to_string(), Value::String(input_text.to_string()));
+            }
+            ToolUse {
+                name: name.to_string(),
                 input,
             }
         }

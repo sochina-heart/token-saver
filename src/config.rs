@@ -8,6 +8,7 @@ pub struct Config {
     pub port: i64,
     pub verbose: bool,
     pub dump_dir: String,
+    pub level: i64,
 }
 
 impl Default for Config {
@@ -17,6 +18,7 @@ impl Default for Config {
             port: 8081,
             verbose: false,
             dump_dir: String::new(),
+            level: crate::compact::level::DEFAULT_LEVEL as i64,
         }
     }
 }
@@ -55,5 +57,6 @@ pub fn load(path: &str) -> Result<Config, String> {
         Err(e) => return Err(e.to_string()),
     };
     cfg = serde_json::from_slice(&data).map_err(|e| e.to_string())?;
+    crate::compact::CompressionLevel::parse_i64(cfg.level)?;
     Ok(cfg)
 }

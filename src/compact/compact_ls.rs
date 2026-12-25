@@ -3,9 +3,6 @@ use super::util::{build_dir_tree, count_files, DirNode};
 use super::{Compactor, Context, ToolInput};
 use std::collections::{HashMap, HashSet};
 
-const LS_LONG_SKIP_BELOW: usize = 20;
-const LS_SHORT_MAX_LINES: usize = 80;
-
 fn is_noise_dir(name: &str) -> bool {
     matches!(
         name,
@@ -59,9 +56,9 @@ impl Compactor for LsCompactor {
         if ls_cmd_has_flag(&cmd, 'R') {
             Ok(compact_ls_recursive(raw))
         } else if ls_cmd_has_flag(&cmd, 'l') {
-            Ok(compact_ls_long(raw))
+            Ok(compact_ls_long(raw, ctx.limit(20)))
         } else {
-            Ok(compact_ls_short(raw))
+            Ok(compact_ls_short(raw, ctx.limit(80)))
         }
     }
 }
@@ -79,7 +76,7 @@ fn ls_cmd_has_flag(cmd: &str, flag: char) -> bool {
     false
 }
 
-fn compact_ls_long(raw: &str) -> String {
+fn compact_ls_long(raw: &str, skip_below: usize) -> String {
     struct ParsedLine<'a> {
         entry: Option<LsEntry>,
         raw: &'a str,
@@ -111,7 +108,7 @@ fn compact_ls_long(raw: &str) -> String {
         });
     }
 
-    if non_noise < LS_LONG_SKIP_BELOW {
+    if non_noise < skip_below {
         let mut b = String::new();
         for p in &parsed {
             if p.is_noop {
@@ -168,7 +165,7 @@ fn compact_ls_long(raw: &str) -> String {
     result
 }
 
-fn compact_ls_short(raw: &str) -> String {
+fn compact_ls_short(raw: &str, max_lines: usize) -> String {
     let trimmed_raw = raw.trim_end_matches('\n');
     let lines: Vec<&str> = trimmed_raw.split('\n').collect();
 
@@ -195,20 +192,17 @@ fn compact_ls_short(raw: &str) -> String {
         kept.push(name.to_string());
     }
 
-    if !saw_suffix_strip && hidden.is_empty() && kept.len() <= LS_SHORT_MAX_LINES {
+    if !saw_suffix_strip && hidden.is_empty() && kept.len() <= max_lines {
         return raw.to_string();
     }
 
     let mut b = String::new();
-    if kept.len() <= LS_SHORT_MAX_LINES {
+    if kept.len() <= max_lines {
         b.push_str(&kept.join("\n"));
     } else {
-        b.push_str(&kept[..LS_SHORT_MAX_LINES].join("\n"));
+        b.push_str(&kept[..max_lines].join("\n"));
         b.push('\n');
-        b.push_str(&format!(
-            "...+{} more entries",
-            kept.len() - LS_SHORT_MAX_LINES
-        ));
+        b.push_str(&format!("...+{} more entries", kept.len() - max_lines));
     }
     if !hidden.is_empty() {
         b.push_str(&format!(

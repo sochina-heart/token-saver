@@ -22,7 +22,7 @@ impl Compactor for FindCompactor {
         match_command(&extract_command_str(tool_input), "find", "")
     }
 
-    fn compact(&self, raw: &str, _ctx: &Context) -> std::result::Result<String, String> {
+    fn compact(&self, raw: &str, ctx: &Context) -> std::result::Result<String, String> {
         let mut paths: Vec<String> = Vec::new();
         for line in raw.trim().split('\n') {
             let line = line.trim();
@@ -64,12 +64,17 @@ impl Compactor for FindCompactor {
         }
         b.push_str(&format!("{} files, {} dirs:\n\n", paths.len(), total_dirs));
 
+        let max_dirs = ctx.limit(FIND_MAX_DIRS);
+        let max_files_per_dir = ctx.limit(FIND_MAX_FILES_PER_DIR);
+        let max_extensions = ctx.limit(FIND_MAX_EXTENSIONS);
+        let hidden_footer_cap = ctx.limit(FIND_HIDDEN_FOOTER_CAP);
+
         let mut st = TreeEmitState {
             b,
-            dir_budget: FIND_MAX_DIRS,
+            dir_budget: max_dirs,
             dirs_dropped: 0,
             hidden: Vec::new(),
-            max_files_per_dir: FIND_MAX_FILES_PER_DIR,
+            max_files_per_dir,
         };
         emit_find_tree(&mut st, &tree, 0, "");
 
@@ -77,7 +82,7 @@ impl Compactor for FindCompactor {
             st.b.push_str(&format!("... +{} more dirs\n", st.dirs_dropped));
         }
 
-        if !st.hidden.is_empty() && st.hidden.len() <= FIND_HIDDEN_FOOTER_CAP {
+        if !st.hidden.is_empty() && st.hidden.len() <= hidden_footer_cap {
             st.b.push_str(&format!("\nhidden ({}):\n", st.hidden.len()));
             for h in &st.hidden {
                 st.b.push_str(h);
@@ -88,8 +93,8 @@ impl Compactor for FindCompactor {
         if ext_count.len() > 1 {
             let mut exts: Vec<(String, usize)> = ext_count.into_iter().collect();
             exts.sort_by(|a, b| b.1.cmp(&a.1));
-            if exts.len() > FIND_MAX_EXTENSIONS {
-                exts.truncate(FIND_MAX_EXTENSIONS);
+            if exts.len() > max_extensions {
+                exts.truncate(max_extensions);
             }
             st.b.push_str("\next:");
             for (ext, n) in &exts {

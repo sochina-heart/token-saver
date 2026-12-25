@@ -1,59 +1,20 @@
 use super::util::is_digits;
 use super::ToolInput;
 
-/// MatchCommand checks if a bash command string matches the given program and subcommand.
+/// Match a bash command against a program and optional subcommand.
+///
+/// Only a single producer is accepted. Allowed prefixes are environment
+/// assignments, repeated `cd <dir> &&`, and `rtk`. Remaining `;` / `&&` / `||`
+/// reject the match. Pipes are accepted only when later stages are `head`,
+/// `tail`, or `grep`/`rg` narrowing.
 pub fn match_command(cmd: &str, program: &str, subcommand: &str) -> bool {
-    let mut cmd = cmd.trim();
-    if cmd.is_empty() {
+    let Some(parts) = invocation_argv(cmd) else {
         return false;
-    }
-
-    let mut rightmost_idx: isize = -1;
-    let mut rightmost_sep = "";
-    for sep in ["&&", ";"] {
-        if let Some(i) = cmd.rfind(sep) {
-            if (i as isize) > rightmost_idx {
-                rightmost_idx = i as isize;
-                rightmost_sep = sep;
-            }
-        }
-    }
-    if rightmost_idx >= 0 {
-        cmd = cmd[rightmost_idx as usize + rightmost_sep.len()..].trim();
-    }
-
-    let producer_owned: String;
-    if cmd.contains('|') {
-        let stages = split_pipeline(cmd);
-        let mut producer = stages[0].trim().to_string();
-        for stage in stages.iter().skip(1) {
-            let parts = shell_split(stage);
-            if parts.is_empty() {
-                continue;
-            }
-            if strip_prog_path(&parts[0]) == "xargs" {
-                producer = unwrap_xargs(stage);
-            }
-        }
-        producer_owned = producer;
-        cmd = producer_owned.as_str();
-    }
-
-    let mut parts = shell_split(cmd);
-    let mut start = 0;
-    while start < parts.len() && parts[start].contains('=') && !parts[start].starts_with('-') {
-        start += 1;
-    }
-    if start > 0 {
-        parts = parts[start..].to_vec();
-    }
-
+    };
     if parts.is_empty() {
         return false;
     }
-
-    let prog = strip_prog_path(&parts[0]);
-    if prog != program {
+    if program_name(&parts[0]) != program_name(program) {
         return false;
     }
     if subcommand.is_empty() {
@@ -81,6 +42,84 @@ pub fn match_command(cmd: &str, program: &str, subcommand: &str) -> bool {
     false
 }
 
+/// Argv of the single producer after prefixes and launcher unwrapping.
+pub fn invocation_argv(cmd: &str) -> Option<Vec<String>> {
+    let producer = producer_command(cmd)?;
+    let mut parts = shell_split(&producer);
+    parts = strip_env_prefix(parts);
+    if parts.is_empty() {
+        return None;
+    }
+    Some(unwrap_launchers(parts))
+}
+
+/// The single producer command string, or `None` when the command is compound.
+pub fn producer_command(cmd: &str) -> Option<String> {
+    let mut cmd = cmd.trim().to_string();
+    if cmd.is_empty() {
+        return None;
+    }
+
+    loop {
+        let trimmed = cmd.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if let Some(rest) = strip_cd_prefix(trimmed) {
+            cmd = rest;
+            continue;
+        }
+        let parts = strip_env_prefix(shell_split(trimmed));
+        if parts
+            .first()
+            .map(|p| program_name(p) == "rtk")
+            .unwrap_or(false)
+        {
+            if parts.len() == 1 {
+                return None;
+            }
+            cmd = parts[1..].join(" ");
+            continue;
+        }
+        cmd = trimmed.to_string();
+        break;
+    }
+
+    if has_top_level_compound(&cmd) {
+        return None;
+    }
+
+    if cmd.contains('|') {
+        let stages = split_pipeline(&cmd);
+        if stages.is_empty() {
+            return None;
+        }
+        for stage in stages.iter().skip(1) {
+            if !is_narrowing_stage(stage) {
+                return None;
+            }
+        }
+        let producer = stages[0].trim();
+        if producer.is_empty() || has_top_level_compound(producer) {
+            return None;
+        }
+        return Some(producer.to_string());
+    }
+
+    Some(cmd)
+}
+
+pub fn program_name(prog: &str) -> String {
+    let base = strip_prog_path(prog);
+    let lower = base.to_ascii_lowercase();
+    for suffix in [".cmd", ".bat", ".exe"] {
+        if let Some(stripped) = lower.strip_suffix(suffix) {
+            return stripped.to_string();
+        }
+    }
+    lower
+}
+
 fn flag_consumes_arg(p: &str) -> bool {
     matches!(
         p,
@@ -94,11 +133,175 @@ fn flag_consumes_arg(p: &str) -> bool {
     )
 }
 
-fn strip_prog_path(prog: &str) -> &str {
+pub fn strip_prog_path(prog: &str) -> &str {
     match prog.rfind('/') {
         Some(idx) => &prog[idx + 1..],
-        None => prog,
+        None => match prog.rfind('\\') {
+            Some(idx) => &prog[idx + 1..],
+            None => prog,
+        },
     }
+}
+
+fn strip_env_prefix(mut parts: Vec<String>) -> Vec<String> {
+    let mut start = 0;
+    while start < parts.len() && parts[start].contains('=') && !parts[start].starts_with('-') {
+        start += 1;
+    }
+    if start > 0 {
+        parts = parts[start..].to_vec();
+    }
+    parts
+}
+
+fn strip_cd_prefix(cmd: &str) -> Option<String> {
+    let parts = shell_split(cmd);
+    if parts.len() < 2 || program_name(&parts[0]) != "cd" {
+        return None;
+    }
+    let idx = find_top_level_sep(cmd, "&&")?;
+    let prefix = cmd[..idx].trim();
+    let prefix_parts = shell_split(prefix);
+    if prefix_parts.len() < 2 || program_name(&prefix_parts[0]) != "cd" {
+        return None;
+    }
+    Some(cmd[idx + 2..].trim().to_string())
+}
+
+fn unwrap_launchers(mut parts: Vec<String>) -> Vec<String> {
+    loop {
+        if parts.is_empty() {
+            return parts;
+        }
+        let prog = program_name(&parts[0]);
+        if prog == "rtk" && parts.len() > 1 {
+            parts = parts[1..].to_vec();
+            continue;
+        }
+        if (prog == "python" || prog == "python3") && parts.len() >= 3 && parts[1] == "-m" {
+            parts = parts[2..].to_vec();
+            continue;
+        }
+        if prog == "uv" && parts.len() >= 3 && parts[1] == "run" {
+            parts = parts[2..].to_vec();
+            continue;
+        }
+        if (prog == "npx" || prog == "bunx") && parts.len() > 1 {
+            parts = skip_launcher_flags(&parts[1..]);
+            continue;
+        }
+        if (prog == "pnpm" || prog == "npm" || prog == "yarn")
+            && parts.len() >= 3
+            && parts[1] == "exec"
+        {
+            parts = skip_launcher_flags(&parts[2..]);
+            continue;
+        }
+        break;
+    }
+    parts
+}
+
+fn skip_launcher_flags(parts: &[String]) -> Vec<String> {
+    let mut i = 0;
+    while i < parts.len() && parts[i].starts_with('-') {
+        i += 1;
+    }
+    parts[i..].to_vec()
+}
+
+fn is_narrowing_stage(stage: &str) -> bool {
+    let parts = strip_env_prefix(shell_split(stage));
+    if parts.is_empty() {
+        return false;
+    }
+    matches!(
+        program_name(&parts[0]).as_str(),
+        "head" | "tail" | "grep" | "rg"
+    )
+}
+
+fn has_top_level_compound(cmd: &str) -> bool {
+    find_top_level_sep(cmd, "&&").is_some()
+        || find_top_level_sep(cmd, "||").is_some()
+        || find_top_level_sep(cmd, ";").is_some()
+        || find_top_level_newline(cmd)
+}
+
+fn find_top_level_newline(cmd: &str) -> bool {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for r in cmd.chars() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if r == '\\' && !in_single {
+            escaped = true;
+            continue;
+        }
+        if r == '\'' && !in_double {
+            in_single = !in_single;
+            continue;
+        }
+        if r == '"' && !in_single {
+            in_double = !in_double;
+            continue;
+        }
+        if !in_single && !in_double && r == '\n' {
+            return true;
+        }
+    }
+    false
+}
+
+fn find_top_level_sep(cmd: &str, sep: &str) -> Option<usize> {
+    let chars: Vec<char> = cmd.chars().collect();
+    let sep_chars: Vec<char> = sep.chars().collect();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let r = chars[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if r == '\\' && !in_single {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if r == '\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if r == '"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double && chars[i..].starts_with(&sep_chars) {
+            if sep == "|" && i + 1 < chars.len() && chars[i + 1] == '|' {
+                i += 2;
+                continue;
+            }
+            return Some(byte_index(cmd, i));
+        }
+        i += 1;
+    }
+    None
+}
+
+fn byte_index(s: &str, char_idx: usize) -> usize {
+    s.char_indices()
+        .nth(char_idx)
+        .map(|(i, _)| i)
+        .unwrap_or(s.len())
 }
 
 fn split_pipeline(cmd: &str) -> Vec<String> {
@@ -143,56 +346,6 @@ fn split_pipeline(cmd: &str) -> Vec<String> {
         stages.push(cur);
     }
     stages
-}
-
-fn xargs_value_flag(p: &str) -> bool {
-    matches!(
-        p,
-        "-I" | "-J"
-            | "-L"
-            | "-n"
-            | "-P"
-            | "-d"
-            | "-E"
-            | "-s"
-            | "-a"
-            | "--max-args"
-            | "--max-procs"
-            | "--delimiter"
-            | "--max-chars"
-            | "--replace"
-            | "--arg-file"
-            | "--max-lines"
-            | "--eof"
-            | "--process-slot-var"
-    )
-}
-
-fn unwrap_xargs(stage: &str) -> String {
-    let parts = shell_split(stage);
-    if parts.is_empty() || strip_prog_path(&parts[0]) != "xargs" {
-        return stage.to_string();
-    }
-    let mut i = 1;
-    while i < parts.len() {
-        let p = &parts[i];
-        if !p.starts_with('-') {
-            break;
-        }
-        if p.contains('=') {
-            i += 1;
-            continue;
-        }
-        if xargs_value_flag(p) {
-            i += 2;
-            continue;
-        }
-        i += 1;
-    }
-    if i >= parts.len() {
-        return stage.to_string();
-    }
-    parts[i..].join(" ")
 }
 
 pub fn shell_split(s: &str) -> Vec<String> {
@@ -273,4 +426,22 @@ pub fn extract_command_str<'a>(tool_input: &'a ToolInput) -> &'a str {
         .get("command")
         .and_then(|v| v.as_str())
         .unwrap_or("")
+}
+
+pub fn bash_argv(tool_name: &str, tool_input: &ToolInput) -> Option<Vec<String>> {
+    if tool_name != "Bash" {
+        return None;
+    }
+    invocation_argv(extract_command_str(tool_input))
+}
+
+pub fn argv_has_flag(argv: &[String], flags: &[&str]) -> bool {
+    argv.iter().any(|p| flags.iter().any(|f| p == f))
+}
+
+pub fn first_positional(argv: &[String]) -> Option<&str> {
+    argv.iter()
+        .skip(1)
+        .find(|p| !p.starts_with('-'))
+        .map(|s| s.as_str())
 }

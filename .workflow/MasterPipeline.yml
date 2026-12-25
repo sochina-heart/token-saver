@@ -1,0 +1,67 @@
+version: '1.0'
+name: master-release
+displayName: Master Release
+triggers:
+  trigger: auto
+  push:
+    branches:
+      precise:
+        - main
+stages:
+  - name: stage-build
+    displayName: 构建
+    strategy: naturally
+    trigger: auto
+    executor: []
+    steps:
+      - step: build@gcc
+        name: build_linux
+        displayName: 构建 Linux 发行包
+        gccVersion: 10.3
+        commands:
+          - export RUSTUP_DIST_SERVER=https://rsproxy.cn
+          - export RUSTUP_UPDATE_ROOT=https://rsproxy.cn/rustup
+          - curl --proto '=https' --tlsv1.2 -sSf https://rsproxy.cn/rustup-init.sh | sh -s -- -y --default-toolchain stable
+          - . "$HOME/.cargo/env"
+          - mkdir -p "$HOME/.cargo"
+          - printf '[source.crates-io]\nreplace-with = "rsproxy-sparse"\n[source.rsproxy-sparse]\nregistry = "sparse+https://rsproxy.cn/index/"\n' > "$HOME/.cargo/config.toml"
+          - cargo test --locked --all-targets
+          - cargo build --release --locked
+          - VER=$(tr -d '[:space:]' < VERSION)
+          - mkdir -p dist/pkg
+          - cp target/release/token-saver LICENSE README.md dist/pkg/
+          - tar -czf "dist/token-saver_${VER}_Linux_x86_64.tar.gz" -C dist/pkg .
+          - cp "dist/token-saver_${VER}_Linux_x86_64.tar.gz" dist/token-saver_Linux_x86_64.tar.gz
+          - (cd dist && sha256sum "token-saver_${VER}_Linux_x86_64.tar.gz" token-saver_Linux_x86_64.tar.gz > checksums.txt)
+          - echo "RELEASE_TAG=${VER}" >> GITEE_PARAMS
+        artifacts:
+          - name: BUILD_ARTIFACT
+            path:
+              - ./dist
+        caches:
+          - ~/.cargo
+        notify: []
+        strategy:
+          retry: '0'
+  - name: stage-release
+    displayName: 发版
+    strategy: naturally
+    trigger: auto
+    executor: []
+    steps:
+      - step: release@gitee
+        name: release_gitee
+        displayName: Gitee Release
+        releaseName: token-saver
+        description: docs/release-notes.md
+        tagName: ${RELEASE_TAG}
+        upstreamArtifact:
+          - BUILD_ARTIFACT
+        assertFiles:
+          - dist/token-saver_Linux_x86_64.tar.gz
+          - dist/checksums.txt
+        prerelease: false
+        allowUpdate: true
+        notify: []
+        strategy:
+          retry: '0'

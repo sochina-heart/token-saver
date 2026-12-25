@@ -847,3 +847,411 @@ async fn handler_no_upstream_and_upstream_error() {
     let resp = p.handle_request(req).await;
     assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
 }
+
+fn responses_request(p: &Proxy, body: Value) -> (Vec<u8>, Option<crate::telemetry::Entry>) {
+    p.process_request(
+        &serde_json::to_vec(&body).unwrap(),
+        "POST",
+        "/v1/responses",
+        "application/json",
+    )
+}
+
+fn responses_output_text(body: &[u8]) -> String {
+    let out: Value = serde_json::from_slice(body).unwrap();
+    let output = &out["input"][1]["output"];
+    output
+        .as_str()
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| output[0]["text"].as_str().unwrap_or("").to_string())
+}
+
+fn code_mode_request(
+    p: &Proxy,
+    js: &str,
+    raw_output: &str,
+) -> (Vec<u8>, Option<crate::telemetry::Entry>) {
+    responses_request(
+        p,
+        json!({
+            "model": "gpt-5.4",
+            "input": [
+                {"type": "custom_tool_call", "call_id": "call_exec", "name": "exec", "input": js},
+                {"type": "custom_tool_call_output", "call_id": "call_exec",
+                 "output": [{"type": "input_text", "text": raw_output}]}
+            ]
+        }),
+    )
+}
+
+fn mvn_output() -> String {
+    let mut s = String::from("[INFO] Scanning for projects...\n");
+    for i in 0..20 {
+        s.push_str(&format!(
+            "Downloading from central: https://repo.example/artifact-{}.jar\n",
+            i
+        ));
+    }
+    s.push_str("[INFO] --- maven-surefire-plugin:3.2.5:test @ app ---\n");
+    s.push_str("[INFO] Running com.example.AppTest\n");
+    s.push_str(
+        "[INFO] Tests run: 12, Failures: 0, Errors: 0, Skipped: 0 - in com.example.AppTest\n",
+    );
+    s.push_str("[INFO] Tests run: 12, Failures: 0, Errors: 0, Skipped: 0\n");
+    s.push_str("[INFO] BUILD SUCCESS\n");
+    s
+}
+
+fn git_status_output() -> String {
+    let mut s = String::from("On branch main\nYour branch is up to date with 'origin/main'.\n\nChanges not staged for commit:\n  (use \"git add <file>...\" to update what will be committed)\n");
+    for i in 0..10 {
+        s.push_str(&format!("\tmodified:   src/file{:02}.go\n", i));
+    }
+    s
+}
+
+#[test]
+fn code_mode_exec_matches_and_passthrough() {
+    let p = new_test_proxy("https://example.com");
+    let raw = mvn_output();
+    let (body, entry) = code_mode_request(
+        &p,
+        r#"const r = await tools.exec_command({"cmd":"mvn test"});"#,
+        &raw,
+    );
+    let entry = entry.expect("entry");
+    assert_eq!(entry.tool_results.len(), 1);
+    assert_eq!(entry.tool_results[0].tool_name, "Bash");
+    assert_eq!(entry.tool_results[0].compactor, "mvn");
+    let got = responses_output_text(&body);
+    assert!(got.contains("BUILD SUCCESS"), "{}", got);
+    assert!(got.contains("Tests run: 12"), "{}", got);
+    assert!(!got.contains("Downloading from "), "{}", got);
+    assert!(got.len() < raw.len());
+
+    let raw = git_status_output();
+    let (body, entry) = code_mode_request(
+        &p,
+        r#"const r = await tools.exec_command({cmd:"git status"});"#,
+        &raw,
+    );
+    let entry = entry.expect("entry");
+    assert_eq!(entry.tool_results[0].compactor, "git_status");
+    let got = responses_output_text(&body);
+    assert!(got.contains("On branch main"), "{}", got);
+    assert!(!got.contains("(use \"git add"), "{}", got);
+    assert!(got.len() < raw.len());
+
+    let multi_js = concat!(
+        "const a = await tools.exec_command({\"cmd\":\"git status\"});\n",
+        "const b = await tools.exec_command({\"cmd\":\"mvn test\"});",
+    );
+    let (body, entry) = code_mode_request(&p, multi_js, &raw);
+    assert_eq!(entry.unwrap().tool_results[0].compactor, "passthrough");
+    assert_eq!(responses_output_text(&body), raw);
+
+    let parallel_mcp = concat!(
+        "const a = tools.mcp__opsmaxx__execute_command({\"command\":\"systemctl status app\"});\n",
+        "const b = tools.mcp__opsmaxx__execute_command({\"command\":\"mvn test\"});\n",
+        "await Promise.all([a, b]);",
+    );
+    let (body, entry) = code_mode_request(&p, parallel_mcp, &raw);
+    assert_eq!(entry.unwrap().tool_results[0].compactor, "passthrough");
+    assert_eq!(responses_output_text(&body), raw);
+
+    let (_, entry) = code_mode_request(&p, "const x = 1;", &raw);
+    assert_eq!(entry.unwrap().tool_results[0].compactor, "passthrough");
+}
+
+#[test]
+fn code_mode_envelope_compacts_body_only() {
+    let p = new_test_proxy("https://example.com");
+    let body_text = git_status_output();
+    let raw = format!(
+        "Script completed\nWall time: 0.05 seconds\nOriginal token count: {}\nOutput:\n{}",
+        body_text.len(),
+        body_text
+    );
+    let (new_body, entry) = code_mode_request(
+        &p,
+        r#"const r = await tools.exec_command({"cmd":"git status"});"#,
+        &raw,
+    );
+    let entry = entry.expect("entry");
+    assert_eq!(entry.tool_results[0].compactor, "git_status");
+    let got = responses_output_text(&new_body);
+    assert!(got.starts_with("Script completed\n"), "{}", got);
+    assert!(got.contains("Output:\n"), "{}", got);
+    assert!(!got.contains("(use \"git add"), "{}", got);
+    assert!(got.len() < raw.len());
+}
+
+#[test]
+fn mcp_remote_shell_and_business_results() {
+    let p = new_test_proxy("https://example.com");
+
+    let mut units = String::from("stdout:\n");
+    for i in 0..60 {
+        units.push_str(&format!("● unit-{:02}.service - My Service {}\n", i, i));
+    }
+    let raw = serde_json::to_string(&json!({
+        "content": [{"type": "text", "text": units}]
+    }))
+    .unwrap();
+    let (body, entry) = responses_request(
+        &p,
+        json!({
+            "model": "gpt-5.4",
+            "input": [
+                {"type": "function_call", "call_id": "call_mcp1",
+                 "name": "mcp__opsmaxx__execute_command",
+                 "arguments": r#"{"command":"systemctl status myapp"}"#},
+                {"type": "function_call_output", "call_id": "call_mcp1", "output": raw}
+            ]
+        }),
+    );
+    let entry = entry.expect("entry");
+    assert_eq!(entry.tool_results[0].compactor, "systemctl");
+    let got = responses_output_text(&body);
+    assert!(got.contains("stdout:"), "{}", got);
+    assert!(got.contains("+20 more units"), "{}", got);
+    assert!(got.len() < raw.len());
+
+    let mvn_raw = format!("stdout:\n{}", mvn_output());
+    let (body, entry) = responses_request(
+        &p,
+        json!({
+            "model": "gpt-5.4",
+            "input": [
+                {"type": "function_call", "call_id": "call_mcp2",
+                 "name": "mcp__opsmaxx__execute_command",
+                 "arguments": r#"{"command":"mvn test"}"#},
+                {"type": "function_call_output", "call_id": "call_mcp2", "output": mvn_raw}
+            ]
+        }),
+    );
+    let entry = entry.expect("entry");
+    assert_eq!(entry.tool_results[0].compactor, "mvn");
+    let got = responses_output_text(&body);
+    assert!(got.contains("BUILD SUCCESS"), "{}", got);
+    assert!(!got.contains("Downloading from "), "{}", got);
+    assert!(got.len() < mvn_raw.len());
+
+    let no_cmd = "connection established to prod01\n".repeat(5);
+    let (body, entry) = responses_request(
+        &p,
+        json!({
+            "model": "gpt-5.4",
+            "input": [
+                {"type": "function_call", "call_id": "call_mcp3",
+                 "name": "mcp__opsmaxx__execute_command",
+                 "arguments": r#"{"host":"prod01"}"#},
+                {"type": "function_call_output", "call_id": "call_mcp3", "output": no_cmd}
+            ]
+        }),
+    );
+    assert_eq!(entry.unwrap().tool_results[0].compactor, "passthrough");
+    assert_eq!(responses_output_text(&body), no_cmd);
+
+    let business = r#"{"memories":[{"id":"m1","text":"deploy notes"}]}"#;
+    let (body, entry) = responses_request(
+        &p,
+        json!({
+            "model": "gpt-5.4",
+            "input": [
+                {"type": "function_call", "call_id": "call_mcp4",
+                 "name": "mcp__memory__search",
+                 "arguments": r#"{"query":"deploy"}"#},
+                {"type": "function_call_output", "call_id": "call_mcp4", "output": business}
+            ]
+        }),
+    );
+    assert_eq!(entry.unwrap().tool_results[0].compactor, "passthrough");
+    assert_eq!(responses_output_text(&body), business);
+}
+
+#[test]
+fn direct_mode_read_bodies_and_log_tail() {
+    let p = new_test_proxy("https://example.com");
+
+    let compound = format!("[INFO] starting\n{}", "src/file.go: ok\n".repeat(90));
+    let (body, entry) = responses_request(
+        &p,
+        json!({
+            "model": "gpt-5.4",
+            "input": [
+                {"type": "function_call", "call_id": "call_compound",
+                 "name": "exec_command", "arguments": r#"{"cmd":"echo start; mvn test"}"#},
+                {"type": "function_call_output", "call_id": "call_compound", "output": compound}
+            ]
+        }),
+    );
+    assert_eq!(entry.unwrap().tool_results[0].compactor, "passthrough");
+    assert_eq!(responses_output_text(&body), compound);
+
+    let file_body = format!(
+        "pub fn main() {{\n{}\n}}\n",
+        "    println!(\"line\");\n".repeat(100)
+    );
+    for cmd in [
+        "cat pom.xml",
+        "sed -n '1,80p' src/main/java/App.java",
+        "tail -n 40 src/main.rs",
+    ] {
+        let (body, entry) = responses_request(
+            &p,
+            json!({
+                "model": "gpt-5.4",
+                "input": [
+                    {"type": "function_call", "call_id": "call_read",
+                     "name": "exec_command", "arguments": json!({"cmd": cmd}).to_string()},
+                    {"type": "function_call_output", "call_id": "call_read", "output": file_body}
+                ]
+            }),
+        );
+        assert_eq!(
+            entry.unwrap().tool_results[0].compactor,
+            "passthrough",
+            "cmd {}",
+            cmd
+        );
+        assert_eq!(responses_output_text(&body), file_body, "cmd {}", cmd);
+    }
+
+    let mut log_body = String::new();
+    for i in 0..60 {
+        log_body.push_str(&format!("2026-12-25 INFO worker tick {}\n", i));
+    }
+    let (body, entry) = responses_request(
+        &p,
+        json!({
+            "model": "gpt-5.4",
+            "input": [
+                {"type": "function_call", "call_id": "call_tail",
+                 "name": "exec_command", "arguments": r#"{"cmd":"tail -n 200 app.log"}"#},
+                {"type": "function_call_output", "call_id": "call_tail", "output": log_body}
+            ]
+        }),
+    );
+    let entry = entry.expect("entry");
+    assert_eq!(entry.tool_results[0].compactor, "log_tail");
+    let got = responses_output_text(&body);
+    assert!(got.contains("... omitted 20 lines ..."), "{}", got);
+    assert!(got.contains("worker tick 59"), "{}", got);
+    assert!(got.len() < log_body.len());
+}
+
+#[test]
+fn malformed_json_returns_raw_and_entry_records_level() {
+    let malformed = b"{not json";
+    let p = new_test_proxy("https://example.com");
+    let (out, entry) = p.process_request(malformed, "POST", "/v1/responses", "application/json");
+    assert_eq!(out, malformed);
+    assert!(entry.is_none());
+
+    let cfg = Config {
+        upstream: "https://example.com".to_string(),
+        verbose: false,
+        logger: Arc::new(Logger::in_memory()),
+        registry: Arc::new(
+            Registry::default_registry()
+                .with_level(crate::compact::CompressionLevel::parse_i64(3).unwrap()),
+        ),
+        dump_dir: String::new(),
+    };
+    let mut p = Proxy::new(cfg);
+    p.codex_auth = None;
+    let body = build_responses_request_body(
+        "call_lvl",
+        "function_call",
+        "exec_command",
+        r#"{"cmd":"git status"}"#,
+        &git_status_output(),
+    );
+    let (new_body, entry) = p.process_request(&body, "POST", "/v1/responses", "application/json");
+    let entry = entry.expect("entry");
+    assert_eq!(entry.level, 3);
+    let json_line = serde_json::to_string(&entry).unwrap();
+    assert!(json_line.contains("\"level\":3"), "{}", json_line);
+    assert!(new_body.len() < body.len());
+}
+
+#[test]
+fn wait_and_write_stdin_passthrough() {
+    let p = new_test_proxy("https://example.com");
+    let cases = [
+        (
+            "wait",
+            r#"{"duration_ms":5000}"#,
+            "Chunk ID: abc\nWall time: 5.0 seconds\nOriginal token count: 12\nOutput:\nOn branch main\nChanges not staged for commit:\n",
+        ),
+        (
+            "write_stdin",
+            r#"{"chars":"\u0003","yield_time_ms":1000}"#,
+            "Chunk ID: def\nWall time: 0.1 seconds\nOriginal token count: 12\nOutput:\nOn branch main\nChanges not staged for commit:\n",
+        ),
+    ];
+    for (name, args, raw) in cases {
+        let (body, entry) = responses_request(
+            &p,
+            json!({
+                "model": "gpt-5.4",
+                "input": [
+                    {"type": "function_call", "call_id": "c", "name": name, "arguments": args},
+                    {"type": "function_call_output", "call_id": "c", "output": raw}
+                ]
+            }),
+        );
+        let entry = entry.expect("entry");
+        assert_eq!(
+            entry.tool_results[0].compactor, "passthrough",
+            "tool {}",
+            name
+        );
+        assert_eq!(responses_output_text(&body), raw, "tool {}", name);
+    }
+}
+
+#[test]
+fn code_mode_single_mcp_remote_command_compacts() {
+    let p = new_test_proxy("https://example.com");
+    let raw = mvn_output();
+    let (body, entry) = code_mode_request(
+        &p,
+        r#"const r = await tools.mcp__opsmaxx__execute_command({"command":"mvn test"});"#,
+        &raw,
+    );
+    let entry = entry.expect("entry");
+    assert_eq!(entry.tool_results[0].compactor, "mvn");
+    let got = responses_output_text(&body);
+    assert!(got.contains("BUILD SUCCESS"), "{}", got);
+    assert!(got.contains("Tests run: 12"), "{}", got);
+    assert!(!got.contains("Downloading from "), "{}", got);
+    assert!(got.len() < raw.len());
+}
+
+#[test]
+fn direct_mode_exec_command_mvn_compacts() {
+    let p = new_test_proxy("https://example.com");
+    let raw = mvn_output();
+    let (body, entry) = responses_request(
+        &p,
+        json!({
+            "model": "gpt-5.4",
+            "input": [
+                {"type": "function_call", "call_id": "call_mvn",
+                 "name": "exec_command", "arguments": r#"{"cmd":"mvn test"}"#},
+                {"type": "function_call_output", "call_id": "call_mvn", "output": raw}
+            ]
+        }),
+    );
+    let entry = entry.expect("entry");
+    assert_eq!(entry.tool_results[0].tool_name, "Bash");
+    assert_eq!(entry.tool_results[0].compactor, "mvn");
+    assert!(entry.tool_results[0].compacted_chars < entry.tool_results[0].original_chars);
+    let got = responses_output_text(&body);
+    assert!(got.contains("BUILD SUCCESS"), "{}", got);
+    assert!(got.contains("Tests run: 12"), "{}", got);
+    assert!(!got.contains("Downloading from "), "{}", got);
+    assert!(got.len() < raw.len());
+}

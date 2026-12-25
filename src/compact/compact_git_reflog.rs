@@ -2,8 +2,6 @@ use super::match_cmd::{explicit_log_limit, extract_command_str, match_command, s
 use super::util::strip_ansi;
 use super::{Compactor, Context, ToolInput};
 
-const GIT_REFLOG_MAX_LINES: usize = 20;
-
 pub struct GitReflogCompactor;
 
 impl Compactor for GitReflogCompactor {
@@ -34,7 +32,7 @@ impl Compactor for GitReflogCompactor {
             .split('\n')
             .filter(|l| !l.trim().is_empty())
             .collect();
-        let mut cap_n = GIT_REFLOG_MAX_LINES;
+        let mut cap_n = ctx.limit(20);
         let explicit = explicit_log_limit(&extract_command_str(&ctx.tool_input));
         if explicit > cap_n {
             cap_n = explicit;

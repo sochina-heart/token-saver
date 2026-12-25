@@ -178,3 +178,22 @@ pub fn is_digits(s: &str) -> bool {
     }
     s.bytes().all(|b| b.is_ascii_digit())
 }
+
+/// Keep the first `max` lines and append a visible omission count.
+/// When `lines` already fits, return `raw` unchanged so callers keep original formatting.
+pub fn cap_head_lines(raw: &str, lines: &[&str], max: usize, more_label: &str) -> String {
+    if lines.len() <= max {
+        return raw.to_string();
+    }
+    let mut b = String::new();
+    for l in &lines[..max] {
+        b.push_str(l);
+        b.push('\n');
+    }
+    b.push_str(&format!("... +{} more {}\n", lines.len() - max, more_label));
+    if b.len() > raw.len() {
+        raw.to_string()
+    } else {
+        b
+    }
+}

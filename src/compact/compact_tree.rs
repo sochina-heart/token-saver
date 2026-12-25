@@ -1,7 +1,6 @@
 use super::match_cmd::{extract_command_str, match_command};
+use super::util::cap_head_lines;
 use super::{Compactor, Context, ToolInput};
-
-const TREE_MAX_LINES: usize = 200;
 
 pub struct TreeCompactor;
 
@@ -17,7 +16,7 @@ impl Compactor for TreeCompactor {
         match_command(&extract_command_str(tool_input), "tree", "")
     }
 
-    fn compact(&self, raw: &str, _ctx: &Context) -> std::result::Result<String, String> {
+    fn compact(&self, raw: &str, ctx: &Context) -> std::result::Result<String, String> {
         let mut out: Vec<&str> = Vec::new();
         for line in raw.split('\n') {
             if line.contains("director") && line.contains("file") {
@@ -28,14 +27,10 @@ impl Compactor for TreeCompactor {
         while out.last().map(|l| l.trim().is_empty()).unwrap_or(false) {
             out.pop();
         }
-        if out.len() > TREE_MAX_LINES {
-            let truncated = &out[..TREE_MAX_LINES];
-            let mut res = truncated.join("\n");
-            res.push_str(&format!(
-                "\n... +{} more entries",
-                out.len() - TREE_MAX_LINES
-            ));
-            return Ok(format!("{}\n", res));
+        let max_lines = ctx.limit(200);
+        if out.len() > max_lines {
+            let capped = cap_head_lines(raw, &out, max_lines, "entries");
+            return Ok(capped);
         }
         Ok(format!("{}\n", out.join("\n")))
     }

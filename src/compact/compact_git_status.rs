@@ -2,8 +2,6 @@ use super::match_cmd::{extract_command_str, match_command};
 use super::util::strip_ansi;
 use super::{Compactor, Context, ToolInput};
 
-const MAX_FILES_PER_CATEGORY: usize = 15;
-
 pub struct GitStatusCompactor;
 
 impl Compactor for GitStatusCompactor {
@@ -22,8 +20,8 @@ impl Compactor for GitStatusCompactor {
         !git_status_is_porcelain_cmd(cmd)
     }
 
-    fn compact(&self, raw: &str, _ctx: &Context) -> std::result::Result<String, String> {
-        Ok(compact_human_status(&strip_ansi(raw)))
+    fn compact(&self, raw: &str, ctx: &Context) -> std::result::Result<String, String> {
+        Ok(compact_human_status(&strip_ansi(raw), ctx.limit(15)))
     }
 }
 
@@ -46,7 +44,7 @@ struct StatusCategory {
     files: Vec<String>,
 }
 
-fn compact_human_status(raw: &str) -> String {
+fn compact_human_status(raw: &str, max_files: usize) -> String {
     let mut branch_line = String::new();
     let mut clean_msg = String::new();
     let mut category = "";
@@ -144,28 +142,25 @@ fn compact_human_status(raw: &str) -> String {
         return b;
     }
 
-    write_category(&mut b, &staged);
-    write_category(&mut b, &not_staged);
-    write_category(&mut b, &unmerged);
-    write_category(&mut b, &untracked);
+    write_category(&mut b, &staged, max_files);
+    write_category(&mut b, &not_staged, max_files);
+    write_category(&mut b, &unmerged, max_files);
+    write_category(&mut b, &untracked, max_files);
     b
 }
 
-fn write_category(b: &mut String, cat: &StatusCategory) {
+fn write_category(b: &mut String, cat: &StatusCategory, max_files: usize) {
     if cat.files.is_empty() {
         return;
     }
     b.push('\n');
     b.push_str(cat.header);
     b.push('\n');
-    let limit = MAX_FILES_PER_CATEGORY.min(cat.files.len());
+    let limit = max_files.min(cat.files.len());
     for f in &cat.files[..limit] {
         b.push_str(&format!("\t{}\n", f));
     }
-    if cat.files.len() > MAX_FILES_PER_CATEGORY {
-        b.push_str(&format!(
-            "\t... +{} more\n",
-            cat.files.len() - MAX_FILES_PER_CATEGORY
-        ));
+    if cat.files.len() > max_files {
+        b.push_str(&format!("\t... +{} more\n", cat.files.len() - max_files));
     }
 }

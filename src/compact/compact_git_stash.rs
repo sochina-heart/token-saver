@@ -1,8 +1,6 @@
 use super::match_cmd::{extract_command_str, match_command, shell_split};
-use super::util::strip_ansi;
+use super::util::{cap_head_lines, strip_ansi};
 use super::{Compactor, Context, ToolInput};
-
-const GIT_STASH_MAX_LINES: usize = 20;
 
 pub struct GitStashCompactor;
 
@@ -35,25 +33,13 @@ impl Compactor for GitStashCompactor {
         false
     }
 
-    fn compact(&self, raw: &str, _ctx: &Context) -> std::result::Result<String, String> {
+    fn compact(&self, raw: &str, ctx: &Context) -> std::result::Result<String, String> {
         let raw = strip_ansi(raw);
         let lines: Vec<&str> = raw
             .trim()
             .split('\n')
             .filter(|l| !l.trim().is_empty())
             .collect();
-        if lines.len() <= GIT_STASH_MAX_LINES {
-            return Ok(raw);
-        }
-        let mut b = String::new();
-        for l in &lines[..GIT_STASH_MAX_LINES] {
-            b.push_str(l);
-            b.push('\n');
-        }
-        b.push_str(&format!(
-            "... +{} more stashes\n",
-            lines.len() - GIT_STASH_MAX_LINES
-        ));
-        Ok(b)
+        Ok(cap_head_lines(&raw, &lines, ctx.limit(20), "stashes"))
     }
 }

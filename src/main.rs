@@ -14,7 +14,10 @@ use std::sync::Arc;
 use crate::proxy::Proxy;
 use crate::telemetry::Logger;
 
-const VERSION: &str = env!("CARGO_PKG_VERSION");
+const VERSION: &str = {
+    const RAW: &str = include_str!("../VERSION");
+    RAW.trim_ascii()
+};
 const COMMIT: &str = match option_env!("TOKEN_SAVER_COMMIT") {
     Some(v) => v,
     None => "none",
@@ -56,6 +59,7 @@ async fn main() {
     let mut upstream: Option<String> = None;
     let mut verbose: Option<bool> = None;
     let mut dump_dir: Option<String> = None;
+    let mut level: Option<i64> = None;
     let mut show_version = false;
 
     let mut i = 0;
@@ -127,6 +131,27 @@ async fn main() {
                 };
                 verbose = Some(v);
             }
+            "level" => {
+                let v = match take_value(&args, &mut i, inline_val) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("token-saver: {}", e);
+                        print_usage();
+                        exit(2);
+                    }
+                };
+                match v.parse::<i64>() {
+                    Ok(n) => level = Some(n),
+                    Err(_) => {
+                        eprintln!(
+                            "token-saver: invalid value {:?} for flag -level: parse error",
+                            v
+                        );
+                        print_usage();
+                        exit(2);
+                    }
+                }
+            }
             "dump-compacted" => {
                 let v = match take_value(&args, &mut i, inline_val) {
                     Ok(v) => v,
@@ -190,9 +215,19 @@ async fn main() {
     if let Some(d) = dump_dir {
         cfg.dump_dir = d;
     }
+    if let Some(n) = level {
+        cfg.level = n;
+    }
+    let compression_level = match compact::CompressionLevel::parse_i64(cfg.level) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("token-saver: {}", e);
+            exit(2);
+        }
+    };
 
     let logger = Arc::new(Logger::new());
-    let registry = Arc::new(compact::Registry::default_registry());
+    let registry = Arc::new(compact::Registry::default_registry().with_level(compression_level));
     let proxy = Arc::new(Proxy::new(proxy::Config {
         upstream: cfg.upstream.clone(),
         verbose: cfg.verbose,
@@ -219,13 +254,21 @@ async fn main() {
             exit(1);
         }
     };
+    let bound_addr = match listener.local_addr() {
+        Ok(a) => a,
+        Err(e) => {
+            eprintln!("token-saver: listen {}: {}", addr, e);
+            exit(1);
+        }
+    };
 
-    eprintln!("token-saver listening on {}", addr);
+    eprintln!("token-saver listening on {}", bound_addr);
     if cfg.upstream.is_empty() {
         eprintln!("  upstream: autodetect (/v1/messages → Anthropic; OpenAI paths → OpenAI or Codex subscription)");
     } else {
         eprintln!("  upstream: {}", cfg.upstream);
     }
+    eprintln!("  level: {}", compression_level.get());
     if !cfg.dump_dir.is_empty() {
         eprintln!("  dump-compacted: {}", cfg.dump_dir);
     }
@@ -240,8 +283,10 @@ async fn health(State(st): State<AppState>) -> Response {
     let version = serde_json::to_string(VERSION).unwrap_or_else(|_| "\"dev\"".to_string());
     let upstream = serde_json::to_string(&st.upstream).unwrap_or_else(|_| "\"\"".to_string());
     let body = format!(
-        "{{\"status\":\"ok\",\"service\":\"token-saver\",\"version\":{},\"upstream\":{}}}",
-        version, upstream
+        "{{\"status\":\"ok\",\"service\":\"token-saver\",\"version\":{},\"upstream\":{},\"level\":{}}}",
+        version,
+        upstream,
+        st.proxy.cfg.registry.level().get()
     );
     ([(CONTENT_TYPE, "application/json")], body).into_response()
 }
@@ -395,6 +440,8 @@ fn print_usage() {
     eprintln!("        path to JSON config file");
     eprintln!("  -dump-compacted string");
     eprintln!("        directory to dump raw + compacted tool outputs (debug; empty disables)");
+    eprintln!("  -level int");
+    eprintln!("        compression level 0..=4 (overrides config; default 2; higher keeps less)");
     eprintln!("  -port int");
     eprintln!("        proxy listen port (overrides config; default 8081)");
     eprintln!("  -upstream string");

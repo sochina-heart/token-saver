@@ -202,9 +202,20 @@ fn match_command_cases() {
         ("cd /tmp && git status", "git", "status", true),
         ("cd foo && cd bar && ls -la", "ls", "", true),
         ("git status | head", "git", "status", true),
-        ("git diff | wc -l", "git", "diff", true),
+        ("git diff | wc -l", "git", "diff", false),
         ("/usr/bin/git status", "git", "status", true),
-        ("echo hello; git status", "git", "status", true),
+        ("echo hello; git status", "git", "status", false),
+        ("echo hi ; rg pattern .", "rg", "", false),
+        ("rg -n PATTERN file || true", "rg", "", false),
+        ("echo start; mvn test", "mvn", "", false),
+        ("cat pom.xml", "cat", "", true),
+        ("sed -n '1,80p' src/main/java/App.java", "sed", "", true),
+        ("tail -n 40 src/main.rs", "tail", "", true),
+        ("tail -n 200 app.log", "tail", "", true),
+        ("mvn -q test", "mvn", "", true),
+        ("./mvnw package", "mvnw", "", true),
+        ("mvnd verify", "mvnd", "", true),
+        ("rtk mvn test", "mvn", "", true),
         ("grep foo bar", "git", "status", false),
         ("", "git", "status", false),
         ("find . -name '*.go'", "find", "", true),
@@ -238,35 +249,39 @@ fn match_command_cases() {
 
 #[test]
 fn match_command_pipeline_routing() {
+    // Only a single producer followed by head/tail/grep/rg narrowing is accepted.
     let tests: Vec<(&str, &str, bool)> = vec![
-        ("find . -name '*.go' | xargs grep foo", "grep", true),
+        ("find . -name '*.go' | xargs grep foo", "grep", false),
         ("find . -name '*.go' | xargs grep foo", "find", false),
         (
             "find /p -type f -name '*.ts' -o -name '*.tsx' | xargs grep PATTERN",
             "grep",
-            true,
+            false,
         ),
-        ("find . | xargs -I {} grep PATTERN {}", "grep", true),
-        ("find . | xargs -n 1 grep PATTERN", "grep", true),
-        ("find . | xargs --max-procs 4 grep PATTERN", "grep", true),
+        ("find . | xargs -I {} grep PATTERN {}", "grep", false),
+        ("find . | xargs -n 1 grep PATTERN", "grep", false),
+        ("find . | xargs --max-procs 4 grep PATTERN", "grep", false),
         (
             "find . | xargs --no-run-if-empty grep PATTERN",
             "grep",
-            true,
+            false,
         ),
-        ("find . | sort | xargs grep foo", "grep", true),
-        ("find . | xargs grep foo | head -10", "grep", true),
+        ("find . | sort | xargs grep foo", "grep", false),
+        ("find . | xargs grep foo | head -10", "grep", false),
+        ("git diff | wc -l", "git", false),
+        ("ls -la | wc", "ls", false),
         ("grep -r foo . | head -10", "grep", true),
-        ("find . -name '*.go' | sort | head -n 80", "find", true),
-        ("find . | sed 's|^./||' | sort | head", "find", true),
+        ("find . -name '*.go' | sort | head -n 80", "find", false),
+        ("find . | sed 's|^./||' | sort | head", "find", false),
         ("git status | head", "git", true),
-        ("rg -n PATTERN file || true", "rg", true),
+        ("rg -n PATTERN file || true", "rg", false),
         (
             "find . -name '*.go' | xargs grep PATTERN || true",
             "grep",
-            true,
+            false,
         ),
-        ("echo hi ; rg pattern .", "rg", true),
+        ("echo hi ; rg pattern .", "rg", false),
+        ("echo hello; git status", "git", false),
         ("grep \"a|b\" file | head", "grep", true),
     ];
     for (cmd, prog, want) in tests {
@@ -788,8 +803,10 @@ fn git_log_tests() {
     ] {
         let out = c.compact(&input50, &bash_ctx(cmd)).unwrap();
         let lines: Vec<&str> = out.trim().split('\n').collect();
-        assert_eq!(lines.len(), 21, "cmd {}", cmd);
-        assert_eq!(*lines.last().unwrap(), "... +30 more commits");
+        assert_eq!(lines.len(), 50, "cmd {}", cmd);
+        assert_eq!(lines[0], "abc00000 feat: change 0", "cmd {}", cmd);
+        assert_eq!(lines[49], "abc00049 feat: change 49", "cmd {}", cmd);
+        assert!(!out.contains("more commits"), "cmd {}", cmd);
     }
 
     for cmd in [
@@ -813,10 +830,9 @@ fn git_log_tests() {
         sb.push_str(&format!("abc{:05} feat: change {}\n", i, i));
     }
     let out = c.compact(&sb, &bash_ctx("git log --oneline -n 5")).unwrap();
-    assert_eq!(
-        out.trim().split('\n').last().unwrap(),
-        "... +10 more commits"
-    );
+    let lines: Vec<&str> = out.trim().split('\n').collect();
+    assert_eq!(lines.len(), 6);
+    assert_eq!(lines[5], "... +25 more commits");
 
     let short = "abc0001 feat: one\nabc0002 feat: two\n";
     assert_eq!(
@@ -885,9 +901,9 @@ fn git_log_tests() {
         ("git log --oneline -10", true),
         ("git log --oneline --graph", true),
         ("git log --oneline | grep feat", true),
-        ("git log --oneline --stat", false),
-        ("git log --oneline -p", false),
-        ("git log --oneline --patch", false),
+        ("git log --oneline --stat", true),
+        ("git log --oneline -p", true),
+        ("git log --oneline --patch", true),
         ("git log --oneline --name-only", false),
     ];
     for (cmd, want) in cases {
@@ -1212,7 +1228,7 @@ fn ls_match_noise_short_recursive() {
         ("ls -F src", true),
         ("ls -d packages", false),
         ("ls --directory packages", false),
-        ("ls -la | wc", true),
+        ("ls -la | wc", false),
     ];
     for (cmd, want) in match_cases {
         assert_eq!(
@@ -1336,14 +1352,14 @@ fn grep_tests() {
         "Grep",
         &json!({"pattern": "foo"}).as_object().unwrap().clone()
     ));
-    assert!(c.matches(
+    assert!(!c.matches(
         "Bash",
         &json!({"command": "find /Users/dev/proj -type f -name '*.ts' | xargs grep PATTERN"})
             .as_object()
             .unwrap()
             .clone()
     ));
-    assert!(c.matches(
+    assert!(!c.matches(
         "Bash",
         &json!({"command": "find . | xargs -I {} grep PATTERN {}"})
             .as_object()
@@ -1568,4 +1584,721 @@ fn large_inputs_are_bounded() {
     let out = TreeCompactor.compact(&sb, &Context::default()).unwrap();
     assert!(out.matches('\n').count() <= 202);
     assert!(out.contains("... +"));
+}
+
+fn registry_at(level: i64) -> Registry {
+    Registry::default_registry().with_level(CompressionLevel::parse_i64(level).unwrap())
+}
+
+fn compact_at(level: i64, cmd: &str, raw: &str) -> crate::compact::CompactResult {
+    registry_at(level).compact(
+        "Bash",
+        &json!({"command": cmd}).as_object().unwrap().clone(),
+        raw,
+    )
+}
+
+#[test]
+fn registry_command_coverage_matches() {
+    let raw = "[INFO] Building app 1.0\n[INFO] BUILD SUCCESS\n[WARNING] deprecated\n";
+    let cases = [
+        ("mvn -q test", "mvn"),
+        ("./mvnw package", "mvn"),
+        ("mvnw.cmd verify", "mvn"),
+        ("mvnd verify", "mvnd"),
+        ("mvnd.cmd test", "mvnd"),
+        ("rtk mvn test", "mvn"),
+        ("rtk mvnd test", "mvnd"),
+        ("gradlew test", "gradle"),
+        ("./gradlew build", "gradle"),
+        ("rtk gradlew test", "gradle"),
+        ("cargo test", "cargo"),
+        ("rtk cargo test", "cargo"),
+        ("python -m pytest", "pytest"),
+        ("python3 -m pytest", "pytest"),
+        ("uv run pytest", "pytest"),
+        ("pytest -q", "pytest"),
+        ("npm run build", "js_build"),
+        ("vite build", "js_build"),
+        ("golangci-lint run", "lint"),
+        ("docker build -t app .", "docker"),
+        ("tail -n 200 app.log", "log_tail"),
+        ("git log --stat", "git_log"),
+        ("git log -p", "git_log"),
+        ("echo start; mvn test", "passthrough"),
+        ("cat pom.xml", "passthrough"),
+        ("sed -n '1,80p' src/main/java/App.java", "passthrough"),
+        ("tail -n 40 src/main.rs", "passthrough"),
+    ];
+    for (cmd, want) in cases {
+        let res = compact_at(2, cmd, raw);
+        assert_eq!(res.compactor_name, want, "cmd {}", cmd);
+        assert!(res.output.len() <= raw.len(), "cmd {}", cmd);
+    }
+}
+
+#[test]
+fn maven_success_and_failure_content() {
+    let success = concat!(
+        "[INFO] Scanning for projects...\n",
+        "Downloading from central: https://repo.example/org/apache/maven/plugins/maven-surefire-plugin.pom\n",
+        "Progress (1): 1.2 kB\n",
+        "[INFO] --- maven-resources-plugin:3.3.1:resources (default-resources) @ app ---\n",
+        "[INFO] --- maven-surefire-plugin:3.2.5:test (default-test) @ app ---\n",
+        "[INFO] Running com.example.AppTest\n",
+        "[INFO] Tests run: 5, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.12 s - in com.example.AppTest\n",
+        "[INFO] Running com.example.ServiceTest\n",
+        "[INFO] Tests run: 7, Failures: 0, Errors: 0, Skipped: 0, Time elapsed: 0.08 s - in com.example.ServiceTest\n",
+        "[INFO] Tests run: 12, Failures: 0, Errors: 0, Skipped: 0\n",
+        "[INFO] BUILD SUCCESS\n",
+        "[INFO] Total time:  3.412 s\n",
+    );
+    let res = compact_at(2, "mvn test", success);
+    assert_eq!(res.compactor_name, "mvn");
+    assert!(!res.output.contains("Downloading from "), "{}", res.output);
+    assert!(!res.output.contains("--- maven"), "{}", res.output);
+    assert!(
+        !res.output.contains("com.example.AppTest"),
+        "{}",
+        res.output
+    );
+    assert!(res.output.contains("Tests run: 12"), "{}", res.output);
+    assert!(res.output.contains("BUILD SUCCESS"), "{}", res.output);
+    assert!(
+        res.output.contains("... collapsed 2 passing test classes"),
+        "{}",
+        res.output
+    );
+    assert!(res.output.len() <= success.len());
+
+    let failure = concat!(
+        "[INFO] Running com.example.BrokenTest\n",
+        "[ERROR] Tests run: 3, Failures: 1, Errors: 0, Skipped: 0, Time elapsed: 0.10 s - in com.example.BrokenTest\n",
+        "[ERROR] com.example.BrokenTest.testAdd:42 expected: <2> but was: <3>\n",
+        "[ERROR] Tests run: 3, Failures: 1, Errors: 0, Skipped: 0\n",
+        "[ERROR] Failed to execute goal org.apache.maven.plugins:maven-surefire-plugin:3.2.5:test on project app\n",
+        "[INFO] BUILD FAILURE\n",
+    );
+    let res = compact_at(2, "mvn test", failure);
+    assert_eq!(res.compactor_name, "mvn");
+    for want in [
+        "com.example.BrokenTest",
+        "Failures: 1",
+        "expected: <2> but was: <3>",
+        "[ERROR]",
+        "BUILD FAILURE",
+    ] {
+        assert!(
+            res.output.contains(want),
+            "missing {} in {}",
+            want,
+            res.output
+        );
+    }
+    assert!(res.output.len() <= failure.len());
+}
+
+#[test]
+fn maven_multimodule_and_mvnd_parallel_failures() {
+    let multi = concat!(
+        "[INFO] Building module-a 1.0\n",
+        "[INFO] --- maven-surefire-plugin:3.2.5:test @ module-a ---\n",
+        "[INFO] Tests run: 4, Failures: 0, Errors: 0, Skipped: 0 - in com.example.ATest\n",
+        "[INFO] Building module-b 1.0\n",
+        "[INFO] Running com.example.BTest\n",
+        "[ERROR] Tests run: 2, Failures: 1, Errors: 0, Skipped: 0 - in com.example.BTest\n",
+        "[ERROR] Failed to execute goal org.apache.maven.plugins:maven-surefire-plugin:3.2.5:test on project module-b\n",
+        "[INFO] Reactor Summary for parent 1.0:\n",
+        "[INFO] module-a ............................................ SUCCESS [  1.2 s]\n",
+        "[INFO] module-b ............................................ FAILURE [  0.9 s]\n",
+        "[INFO] BUILD FAILURE\n",
+    );
+    let res = compact_at(2, "mvn test", multi);
+    assert_eq!(res.compactor_name, "mvn");
+    for want in [
+        "Reactor Summary",
+        "module-a",
+        "module-b",
+        "FAILURE",
+        "BUILD FAILURE",
+        "Failed to execute goal",
+    ] {
+        assert!(
+            res.output.contains(want),
+            "missing {} in {}",
+            want,
+            res.output
+        );
+    }
+    assert!(res.output.len() <= multi.len());
+
+    let parallel = concat!(
+        "[module-a] [INFO] Building module-a 1.0\n",
+        "[module-b] [INFO] Building module-b 1.0\n",
+        "[module-a] [INFO] Tests run: 4, Failures: 0, Errors: 0, Skipped: 0 - in com.example.ATest\n",
+        "[module-b] [ERROR] Tests run: 2, Failures: 1, Errors: 0, Skipped: 0 - in com.example.BTest\n",
+        "[module-b] [ERROR] Failed to execute goal on project module-b\n",
+        "[module-b] [INFO] BUILD FAILURE\n",
+    );
+    let res = compact_at(2, "mvnd test", parallel);
+    assert_eq!(res.compactor_name, "mvnd");
+    for want in [
+        "[module-b]",
+        "com.example.BTest",
+        "[ERROR]",
+        "BUILD FAILURE",
+    ] {
+        assert!(
+            res.output.contains(want),
+            "missing {} in {}",
+            want,
+            res.output
+        );
+    }
+    assert!(
+        res.output.contains("... collapsed 1 passing test classes"),
+        "{}",
+        res.output
+    );
+    assert!(
+        !res.output.contains("more failing classes"),
+        "{}",
+        res.output
+    );
+    assert!(res.output.len() <= parallel.len());
+}
+
+#[test]
+fn maven_quiet_failure_and_debug_passthrough() {
+    let quiet = concat!(
+        "[ERROR] Failed to execute goal org.apache.maven.plugins:maven-compiler-plugin:3.11.0:compile\n",
+        "[ERROR] /src/main/java/App.java:[12,9] cannot find symbol\n",
+        "[ERROR] To see the full stack trace of the errors, re-run Maven with the -e switch.\n",
+        "[ERROR] Re-run Maven using the -X switch to enable full debug logging.\n",
+    );
+    let res = compact_at(2, "mvn -q test", quiet);
+    assert_eq!(res.compactor_name, "mvn");
+    assert!(res.output.contains("[ERROR]"), "{}", res.output);
+    assert!(
+        res.output.contains("Failed to execute goal"),
+        "{}",
+        res.output
+    );
+    assert!(res.output.contains("App.java:[12,9]"), "{}", res.output);
+    assert!(
+        !res.output.contains("To see the full stack trace"),
+        "{}",
+        res.output
+    );
+    assert!(res.output.len() <= quiet.len());
+
+    let debug = "[INFO] Debugging enabled\n[DEBUG] classpath=...\n[INFO] BUILD SUCCESS\n";
+    let res = compact_at(2, "mvn -X test", debug);
+    assert_eq!(res.compactor_name, "mvn");
+    assert_eq!(res.output, debug);
+    assert!(!res.changed);
+}
+
+#[test]
+fn js_build_and_docker_build_diagnostics() {
+    let build = concat!(
+        "vite v5.0.0 building for production...\n",
+        "transforming (1) src/main.ts...\n",
+        "transforming (2) src/app.ts...\n",
+        "warning: deprecated API used in src/app.ts\n",
+        "src/app.ts:10:5 - error TS2304: Cannot find name 'foo'\n",
+        "✓ 42 modules transformed.\n",
+        "dist/assets/index.js  120.00 kB\n",
+        "✓ built in 1.20s\n",
+    );
+    for cmd in ["npm run build", "vite build"] {
+        let res = compact_at(2, cmd, build);
+        assert_eq!(res.compactor_name, "js_build", "cmd {}", cmd);
+        for want in [
+            "warning: deprecated",
+            "error TS2304",
+            "dist/assets/index.js",
+            "built in",
+        ] {
+            assert!(res.output.contains(want), "cmd {} missing {}", cmd, want);
+        }
+        assert!(!res.output.contains("transforming (1)"), "cmd {}", cmd);
+        assert!(res.output.len() <= build.len(), "cmd {}", cmd);
+    }
+
+    let docker_fail = concat!(
+        "#1 [internal] load build definition from Dockerfile\n",
+        "#1 DONE 0.0s\n",
+        "#4 [2/4] RUN npm run build\n",
+        "#4 0.1234 npm ERR! error TS2304: Cannot find name 'foo'\n",
+        "#4 ERROR: process \"/bin/sh -c npm run build\" did not complete successfully: exit code: 1\n",
+    );
+    let res = compact_at(2, "docker build -t app .", docker_fail);
+    assert_eq!(res.compactor_name, "docker");
+    for want in ["ERROR: process", "/bin/sh -c npm run build", "TS2304"] {
+        assert!(
+            res.output.contains(want),
+            "missing {} in {}",
+            want,
+            res.output
+        );
+    }
+    assert!(!res.output.contains("#1 DONE"), "{}", res.output);
+    assert!(res.output.len() <= docker_fail.len());
+}
+
+#[test]
+fn git_log_full_and_patch_intent() {
+    let mut full = String::new();
+    for i in 0..35 {
+        full.push_str(&format!(
+            "commit abc{:05}\nAuthor: Alice <alice@example.com>\nDate:   Mon Jan 1 00:00:00 2024 +0000\n\n    feat: change {}\n\n",
+            i, i
+        ));
+    }
+    let res = compact_at(2, "git log -n 30", &full);
+    assert_eq!(res.compactor_name, "git_log");
+    let lines: Vec<&str> = res.output.trim().split('\n').collect();
+    assert_eq!(lines.len(), 31, "{}", res.output);
+    assert!(
+        lines[0].contains("abc00000")
+            && lines[0].contains("Alice")
+            && lines[0].contains("feat: change 0")
+    );
+    assert!(lines[29].contains("abc00029") && lines[29].contains("feat: change 29"));
+    assert_eq!(lines[30], "... +5 more commits");
+    assert!(!res.output.contains("Date:"));
+    assert!(res.output.len() <= full.len());
+
+    let stat = concat!(
+        "commit abc1234567890\n",
+        "Author: Alice <alice@example.com>\n",
+        "Date:   Mon Jan 1 00:00:00 2024 +0000\n",
+        "\n",
+        "    fix: adjust parser\n",
+        "\n",
+        " src/app.rs | 2 +-\n",
+        " 1 file changed, 1 insertion(+), 1 deletion(-)\n",
+        "\n",
+    );
+    let res = compact_at(2, "git log --stat", stat);
+    assert_eq!(res.compactor_name, "git_log");
+    for want in [
+        "commit abc1234567890",
+        "src/app.rs | 2 +-",
+        "1 file changed, 1 insertion(+), 1 deletion(-)",
+    ] {
+        assert!(
+            res.output.contains(want),
+            "missing {} in {}",
+            want,
+            res.output
+        );
+    }
+    assert!(!res.output.contains("diff --git"), "{}", res.output);
+    assert!(res.output.len() <= stat.len());
+
+    let diff = concat!(
+        "commit abc1234\nAuthor: Alice <alice@example.com>\n\n    feat: ship\n\n",
+        "diff --git a/src/app.rs b/src/app.rs\n",
+        "index 1111111..2222222 100644\n",
+        "--- a/src/app.rs\n",
+        "+++ b/src/app.rs\n",
+        "@@ -1 +1 @@\n",
+        "-old\n",
+        "+new\n",
+    );
+    for cmd in ["git log -p", "git log --patch"] {
+        let res = compact_at(2, cmd, diff);
+        assert_eq!(res.compactor_name, "git_log", "cmd {}", cmd);
+        assert!(
+            !res.output.contains("diff --git"),
+            "cmd {} {}",
+            cmd,
+            res.output
+        );
+        assert!(!res.output.contains("index 1111111"), "cmd {}", cmd);
+        assert!(res.output.contains("--- a/src/app.rs"), "cmd {}", cmd);
+        assert!(res.output.contains("+new"), "cmd {}", cmd);
+        assert!(res.output.len() <= diff.len(), "cmd {}", cmd);
+    }
+}
+
+#[test]
+fn compression_level_behavior() {
+    assert_eq!(CompressionLevel::DEFAULT.get(), 2);
+    assert_eq!(registry_at(2).level().get(), 2);
+
+    let mut oneline = String::new();
+    for i in 0..50 {
+        oneline.push_str(&format!("abc{:05} feat: change {}\n", i, i));
+    }
+    let at2 = compact_at(2, "git log --oneline", &oneline);
+    assert_eq!(at2.output.trim().split('\n').count(), 21);
+    assert!(at2.output.contains("... +30 more commits"));
+
+    let status = "On branch main\nYour branch is up to date with 'origin/main'.\n\nChanges not staged for commit:\n  (use \"git add\" to stage)\n\tmodified:   foo.go\n";
+    let unknown = "line one\nline two\n";
+    for cmd in ["git status", "echo hello"] {
+        let raw = if cmd == "git status" { status } else { unknown };
+        let res = compact_at(0, cmd, raw);
+        assert_eq!(res.compactor_name, "passthrough", "cmd {}", cmd);
+        assert_eq!(res.output, raw, "cmd {}", cmd);
+        assert!(!res.changed, "cmd {}", cmd);
+    }
+
+    let at1 = compact_at(1, "git log --oneline", &oneline);
+    let at1_lines = at1.output.trim().split('\n').count();
+    assert_eq!(at1_lines, 41);
+    assert!(at1.output.contains("... +10 more commits"));
+    assert!(at1_lines > at2.output.trim().split('\n').count());
+
+    let at3 = compact_at(3, "git log --oneline", &oneline);
+    let at3_lines = at3.output.trim().split('\n').count();
+    assert_eq!(at3_lines, 11);
+    assert!(at3.output.contains("... +40 more commits"));
+    assert!(at3_lines < at2.output.trim().split('\n').count());
+
+    let messy = "\x1b[31mprogress 50%\x1b[0m\nprogress 50%\nprogress 50%\nSTATUS ok\nSTATUS ok\n";
+    let res = compact_at(3, "echo noisy", messy);
+    assert_eq!(res.compactor_name, "normalize", "{}", res.output);
+    assert!(!res.output.contains("\x1b["), "{}", res.output);
+    assert_eq!(
+        res.output.matches("progress 50%").count(),
+        1,
+        "{}",
+        res.output
+    );
+    assert_eq!(res.output.matches("STATUS ok").count(), 1, "{}", res.output);
+
+    let mut long_log = String::new();
+    for i in 0..120 {
+        if i == 5 || i == 115 {
+            long_log.push_str(&format!("ERROR: step {} failed\n", i));
+        } else {
+            long_log.push_str(&format!("info: log line {}\n", i));
+        }
+    }
+    let res = compact_at(4, "echo long", &long_log);
+    assert_eq!(res.compactor_name, "truncate", "{}", res.output);
+    assert!(
+        res.output.contains("... omitted 90 lines ..."),
+        "{}",
+        res.output
+    );
+    assert!(res.output.starts_with("info: log line 0\n"));
+    assert!(res.output.contains("ERROR: step 5 failed"));
+    assert!(res.output.contains("ERROR: step 115 failed"));
+    assert!(res.output.trim_end().ends_with("info: log line 119"));
+    assert!(res.output.len() <= long_log.len());
+
+    for cmd in [
+        "cat /tmp/app.log",
+        "sed -n '1,80p' /tmp/app.log",
+        "nl -ba /tmp/app.log",
+        "tail -n 40 src/main.rs",
+    ] {
+        let res = compact_at(4, cmd, &long_log);
+        assert_eq!(res.compactor_name, "passthrough", "cmd {}", cmd);
+        assert_eq!(res.output, long_log, "cmd {}", cmd);
+    }
+}
+
+#[test]
+fn safety_never_expands_and_compound_passthrough() {
+    let mut oneline50 = String::new();
+    for i in 0..50 {
+        oneline50.push_str(&format!("abc{:05} feat: change {}\n", i, i));
+    }
+    let mut ls100 = String::new();
+    for i in 0..100 {
+        ls100.push_str(&format!(
+            "-rw-r--r-- 1 u g 100 Apr 1 10:00 file{:03}.txt\n",
+            i
+        ));
+    }
+    let mut tree300 = String::from(".\n");
+    for i in 0..300 {
+        tree300.push_str(&format!("\u{251c}\u{2500}\u{2500} file{}.txt\n", i));
+    }
+    let cases = [
+        ("git log --oneline -n 50", oneline50.as_str()),
+        ("ls -la", ls100.as_str()),
+        ("grep -rn foo .", ls100.as_str()),
+        ("find . -name '*.go'", ls100.as_str()),
+        ("tree", tree300.as_str()),
+        (
+            "mvn test",
+            "[ERROR] Failed to execute goal\n[INFO] BUILD FAILURE\n",
+        ),
+        (
+            "mvnd test",
+            "[module-b] [ERROR] Tests run: 1, Failures: 1\n",
+        ),
+        (
+            "npm run build",
+            "transforming...\nerror TS2304\n✓ built in 1s\n",
+        ),
+        ("docker build -t app .", "#4 ERROR: process failed\n"),
+        ("echo unknown", "\x1b[31mhello\x1b[0m\nhello\n"),
+    ];
+    for level in 0..=4 {
+        for (cmd, raw) in cases {
+            let res = compact_at(level, cmd, raw);
+            assert!(
+                res.output.len() <= raw.len(),
+                "level {} cmd {} raw {} out {}",
+                level,
+                cmd,
+                raw.len(),
+                res.output.len()
+            );
+            if level == 0 {
+                assert_eq!(res.output, raw, "level 0 cmd {}", cmd);
+            }
+        }
+    }
+
+    let compound_raw = format!(
+        "USER PID %CPU COMMAND\n{}",
+        "root 1 0.0 /usr/bin/node\n".repeat(100)
+    );
+    let res = compact_at(2, "ps aux; echo ---; ls -la", &compound_raw);
+    assert_eq!(res.compactor_name, "passthrough");
+    assert_eq!(res.output, compound_raw);
+    assert_eq!(res.output.lines().count(), 101);
+}
+
+#[test]
+fn git_log_stat_keeps_real_stat_summary() {
+    let stat = concat!(
+        "commit abc1234567890\n",
+        "Author: Alice <alice@example.com>\n",
+        "Date:   Mon Jan 1 00:00:00 2024 +0000\n",
+        "\n",
+        "    fix: adjust parser\n",
+        "\n",
+        " src/app.rs | 2 +-\n",
+        " 1 file changed, 1 insertion(+), 1 deletion(-)\n",
+        "\n",
+    );
+    let res = compact_at(2, "git log --stat -n 1", stat);
+    assert_eq!(res.compactor_name, "git_log");
+    for want in [
+        "commit abc1234567890",
+        "src/app.rs | 2 +-",
+        "1 file changed",
+    ] {
+        assert!(
+            res.output.contains(want),
+            "missing {} in {}",
+            want,
+            res.output
+        );
+    }
+    assert!(!res.output.contains("diff --git"), "{}", res.output);
+    assert!(
+        !res.output
+            .lines()
+            .any(|l| l.contains("abc1234567890") && l.contains("Alice")),
+        "collapsed into single-line list: {}",
+        res.output
+    );
+    assert!(res.output.len() <= stat.len());
+}
+
+#[test]
+fn maven_assertion_and_failing_class_cap() {
+    let mut many = String::from("[INFO] Running com.example.ManyFailuresTest\n");
+    for i in 0..25 {
+        many.push_str(&format!(
+            "[ERROR] Tests run: 1, Failures: 1, Errors: 0, Skipped: 0 - in com.example.Fail{}Test\n",
+            i
+        ));
+    }
+    many.push_str("[ERROR] Tests run: 25, Failures: 25, Errors: 0, Skipped: 0\n");
+    many.push_str("[INFO] BUILD FAILURE\n");
+    let res = compact_at(2, "mvn test", &many);
+    assert_eq!(res.compactor_name, "mvn");
+    assert!(
+        res.output.contains("com.example.Fail0Test"),
+        "{}",
+        res.output
+    );
+    assert!(
+        res.output.contains("... +5 more failing classes"),
+        "{}",
+        res.output
+    );
+    assert!(res.output.contains("BUILD FAILURE"), "{}", res.output);
+    assert!(res.output.len() <= many.len());
+}
+
+#[test]
+fn maven_diagnostic_goals_passthrough() {
+    let raw = concat!(
+        "[INFO] Scanning for projects...\n",
+        "[INFO] --- maven-help-plugin:3.4.0:evaluate (default-cli) @ app ---\n",
+        "[ERROR] Failed to execute goal\n",
+    );
+    for cmd in [
+        "mvn help:evaluate -Dexpression=project.version",
+        "mvn dependency:tree",
+    ] {
+        let res = compact_at(2, cmd, raw);
+        assert_eq!(res.compactor_name, "mvn", "cmd {}", cmd);
+        assert_eq!(res.output, raw, "cmd {}", cmd);
+        assert!(!res.changed, "cmd {}", cmd);
+    }
+}
+
+#[test]
+fn cargo_pytest_gradle_compactors_keep_diagnostics() {
+    let cargo = concat!(
+        "   Compiling app v0.1.0 (/src/app)\n",
+        "    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.50s\n",
+        "     Running unittests src/lib.rs (target/debug/deps/app-1234)\n",
+        "\n",
+        "running 3 tests\n",
+        "test foo ... ok\n",
+        "test bar ... ok\n",
+        "test baz ... FAILED\n",
+        "\n",
+        "failures:\n",
+        "\n",
+        "---- baz stdout ----\n",
+        "thread 'baz' panicked at src/lib.rs:10:5:\n",
+        "assertion `left == right` failed\n",
+        "\n",
+        "failures:\n",
+        "    baz\n",
+        "\n",
+        "test result: FAILED. 2 passed; 1 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.01s\n",
+    );
+    let res = compact_at(2, "cargo test", cargo);
+    assert_eq!(res.compactor_name, "cargo");
+    assert!(!res.output.contains("test foo ... ok"), "{}", res.output);
+    assert!(
+        res.output.contains("---- baz stdout ----"),
+        "{}",
+        res.output
+    );
+    assert!(res.output.contains("test result: FAILED"), "{}", res.output);
+    assert!(res.output.len() <= cargo.len());
+
+    let pytest = concat!(
+        "============================= test session starts ==============================\n",
+        "collected 3 items\n",
+        "\n",
+        "tests/test_app.py::test_ok PASSED                                        [ 33%]\n",
+        "tests/test_app.py::test_other PASSED                                     [ 66%]\n",
+        "tests/test_app.py::test_broken FAILED                                    [100%]\n",
+        "\n",
+        "=================================== FAILURES ===================================\n",
+        "________________________________ test_broken _________________________________\n",
+        "\n",
+        "    def test_broken():\n",
+        ">       assert 2 == 3\n",
+        "E       assert 2 == 3\n",
+        "\n",
+        "tests/test_app.py:9: AssertionError\n",
+        "=========================== short test summary info ============================\n",
+        "FAILED tests/test_app.py::test_broken - assert 2 == 3\n",
+        "========================= 1 failed, 2 passed in 0.12s ==========================\n",
+    );
+    let res = compact_at(2, "python -m pytest", pytest);
+    assert_eq!(res.compactor_name, "pytest");
+    assert!(!res.output.contains("PASSED"), "{}", res.output);
+    assert!(res.output.contains("FAILURES"), "{}", res.output);
+    assert!(res.output.contains("test_broken"), "{}", res.output);
+    assert!(res.output.contains("1 failed, 2 passed"), "{}", res.output);
+    assert!(res.output.len() <= pytest.len());
+
+    let gradle = concat!(
+        "Starting a Gradle Daemon (subsequent builds will be faster)\n",
+        "> Configure project :app\n",
+        "> Task :app:compileJava\n",
+        "> Task :app:compileTestJava\n",
+        "> Task :app:test FAILED\n",
+        "\n",
+        "FAILURE: Build failed with an exception.\n",
+        "\n",
+        "* What went wrong:\n",
+        "Execution failed for task ':app:test'.\n",
+        "\n",
+        "BUILD FAILED in 3s\n",
+    );
+    let res = compact_at(2, "./gradlew test", gradle);
+    assert_eq!(res.compactor_name, "gradle");
+    assert!(
+        !res.output.contains("> Task :app:compileJava"),
+        "{}",
+        res.output
+    );
+    assert!(
+        !res.output.contains("Starting a Gradle Daemon"),
+        "{}",
+        res.output
+    );
+    for want in [
+        "FAILURE:",
+        "What went wrong",
+        "Execution failed for task",
+        "BUILD FAILED",
+    ] {
+        assert!(
+            res.output.contains(want),
+            "missing {} in {}",
+            want,
+            res.output
+        );
+    }
+    assert!(res.output.len() <= gradle.len());
+}
+
+#[test]
+fn level_four_preserves_middle_errors_and_head_reads() {
+    let mut long_log = String::new();
+    for i in 0..120 {
+        if i == 60 {
+            long_log.push_str("ERROR: middle step failed\n");
+        } else if i == 70 {
+            long_log.push_str("warning: middle warning\n");
+        } else if i == 80 {
+            long_log.push_str("src/app.rs:12: middle coordinate\n");
+        } else {
+            long_log.push_str(&format!("info: log line {}\n", i));
+        }
+    }
+    let res = compact_at(4, "echo long", &long_log);
+    assert_eq!(res.compactor_name, "truncate", "{}", res.output);
+    assert!(res.output.contains("... omitted "), "{}", res.output);
+    for want in [
+        "ERROR: middle step failed",
+        "warning: middle warning",
+        "src/app.rs:12: middle coordinate",
+    ] {
+        assert!(
+            res.output.contains(want),
+            "missing {} in {}",
+            want,
+            res.output
+        );
+    }
+    assert!(res.output.len() <= long_log.len());
+
+    let res = compact_at(4, "head -n 40 src/main.rs", &long_log);
+    assert_eq!(res.compactor_name, "passthrough", "{}", res.output);
+    assert_eq!(res.output, long_log);
+}
+
+#[test]
+fn newline_compound_commands_passthrough() {
+    let cmd = "git status\nls -la";
+    assert!(!match_command(cmd, "git", "status"));
+    assert!(!match_command(cmd, "ls", ""));
+    let raw = "On branch main\n-rw-r--r-- 1 u g 100 Apr 1 10:00 file.txt\n";
+    let res = compact_at(2, cmd, raw);
+    assert_eq!(res.compactor_name, "passthrough");
+    assert_eq!(res.output, raw);
 }

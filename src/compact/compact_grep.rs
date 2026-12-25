@@ -8,6 +8,25 @@ const GREP_MAX_PER_FILE: usize = 10;
 const GREP_MAX_LINE_LEN: usize = 150;
 const HIDDEN_FILES_FOOTER_CAP: usize = 50;
 
+#[derive(Clone, Copy)]
+struct GrepLimits {
+    max_results: usize,
+    max_per_file: usize,
+    max_line_len: usize,
+    hidden_footer_cap: usize,
+}
+
+impl GrepLimits {
+    fn from_ctx(ctx: &Context) -> Self {
+        Self {
+            max_results: ctx.limit(GREP_MAX_RESULTS),
+            max_per_file: ctx.limit(GREP_MAX_PER_FILE),
+            max_line_len: ctx.limit(GREP_MAX_LINE_LEN),
+            hidden_footer_cap: ctx.limit(HIDDEN_FILES_FOOTER_CAP),
+        }
+    }
+}
+
 pub struct GrepCompactor;
 
 impl Compactor for GrepCompactor {
@@ -29,6 +48,7 @@ impl Compactor for GrepCompactor {
 
         let cmd = extract_command_str(&ctx.tool_input);
         let pattern = extract_grep_pattern(&cmd);
+        let limits = GrepLimits::from_ctx(ctx);
 
         if has_grep_flag(&cmd, &["l", "files-with-matches"]) {
             return Ok(compact_grep_path_list(&raw));
@@ -39,7 +59,9 @@ impl Compactor for GrepCompactor {
 
         match format {
             GrepFormat::PathList => return Ok(compact_grep_path_list(&raw)),
-            GrepFormat::ContentOnly => return Ok(compact_grep_content_only(&lines, &pattern)),
+            GrepFormat::ContentOnly => {
+                return Ok(compact_grep_content_only(&lines, &pattern, limits))
+            }
             _ => {}
         }
 
@@ -88,7 +110,7 @@ impl Compactor for GrepCompactor {
             }
             file_matches.entry(file).or_default().push(Match {
                 line_num,
-                content: truncate_line(content.trim(), GREP_MAX_LINE_LEN, &pattern),
+                content: truncate_line(content.trim(), limits.max_line_len, &pattern),
                 is_context,
             });
         }
@@ -97,7 +119,7 @@ impl Compactor for GrepCompactor {
             return Ok(raw);
         }
 
-        let files_shown = file_order.len().min(GREP_MAX_RESULTS);
+        let files_shown = file_order.len().min(limits.max_results);
         let shown_files: Vec<String> = file_order[..files_shown].to_vec();
         let hidden_files: Vec<String> = file_order[files_shown..].to_vec();
 
@@ -136,7 +158,7 @@ impl Compactor for GrepCompactor {
                 real_match_count(file)
             ));
 
-            let limit = matches.len().min(GREP_MAX_PER_FILE);
+            let limit = matches.len().min(limits.max_per_file);
             for m in &matches[..limit] {
                 let sep = if m.is_context { "-" } else { ":" };
                 if m.line_num.is_empty() {
@@ -146,10 +168,10 @@ impl Compactor for GrepCompactor {
                 }
             }
             accounted_for += real_match_count(file);
-            if matches.len() > GREP_MAX_PER_FILE {
+            if matches.len() > limits.max_per_file {
                 b.push_str(&format!(
                     "  ... +{} more\n",
-                    matches.len() - GREP_MAX_PER_FILE
+                    matches.len() - limits.max_per_file
                 ));
             }
             b.push('\n');
@@ -163,16 +185,16 @@ impl Compactor for GrepCompactor {
                 hidden_files.len()
             ));
             b.push_str(&format!("\nhidden ({}):\n", hidden_files.len()));
-            let limit = hidden_files.len().min(HIDDEN_FILES_FOOTER_CAP);
+            let limit = hidden_files.len().min(limits.hidden_footer_cap);
             let mut hidden_sorted = hidden_files.clone();
             hidden_sorted.sort_by(|a, b| real_match_count(b).cmp(&real_match_count(a)));
             for f in &hidden_sorted[..limit] {
                 b.push_str(&format!("  {}: {}\n", f, real_match_count(f)));
             }
-            if hidden_files.len() > HIDDEN_FILES_FOOTER_CAP {
+            if hidden_files.len() > limits.hidden_footer_cap {
                 b.push_str(&format!(
                     "... +{} more\n",
-                    hidden_files.len() - HIDDEN_FILES_FOOTER_CAP
+                    hidden_files.len() - limits.hidden_footer_cap
                 ));
             }
         }
@@ -289,7 +311,7 @@ fn compact_grep_path_list(raw: &str) -> String {
     compact_path_list(&paths)
 }
 
-fn compact_grep_content_only(lines: &[&str], pattern: &str) -> String {
+fn compact_grep_content_only(lines: &[&str], pattern: &str, limits: GrepLimits) -> String {
     struct Entry {
         line_num: String,
         content: String,
@@ -313,7 +335,7 @@ fn compact_grep_content_only(lines: &[&str], pattern: &str) -> String {
         }
         entries.push(Entry {
             line_num,
-            content: truncate_line(content.trim(), GREP_MAX_LINE_LEN, pattern),
+            content: truncate_line(content.trim(), limits.max_line_len, pattern),
         });
     }
     if entries.is_empty() {
@@ -322,7 +344,7 @@ fn compact_grep_content_only(lines: &[&str], pattern: &str) -> String {
 
     let mut b = String::new();
     b.push_str(&format!("{} matches:\n", entries.len()));
-    let limit = entries.len().min(GREP_MAX_RESULTS);
+    let limit = entries.len().min(limits.max_results);
     for e in &entries[..limit] {
         if e.line_num.is_empty() {
             b.push_str(&format!("  {}\n", e.content));

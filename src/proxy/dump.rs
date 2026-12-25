@@ -41,6 +41,7 @@ pub fn dump_artifact(
         "tool_name": tu.name,
         "input_summary": tool_use_summary(tu),
         "compactor": compactor,
+        "level": p.cfg.registry.level().get(),
         "original_chars": raw.len(),
         "compacted_chars": final_out.len(),
         "changed": raw != final_out,

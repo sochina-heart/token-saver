@@ -1,13 +1,18 @@
+use super::level::{normalize_output, protects_file_body, truncate_unmatched, CompressionLevel};
 use super::*;
 
 /// Registry holds ordered list of compactors. First match wins.
 pub struct Registry {
     compactors: Vec<Box<dyn Compactor>>,
+    level: CompressionLevel,
 }
 
 impl Registry {
     pub fn new(compactors: Vec<Box<dyn Compactor>>) -> Self {
-        Self { compactors }
+        Self {
+            compactors,
+            level: CompressionLevel::DEFAULT,
+        }
     }
 
     pub fn default_registry() -> Self {
@@ -23,15 +28,46 @@ impl Registry {
             Box::new(GrepCompactor),
             Box::new(FindCompactor),
             Box::new(TreeCompactor),
+            Box::new(MavenCompactor::mvn()),
+            Box::new(MavenCompactor::mvnd()),
+            Box::new(GradleCompactor),
+            Box::new(CargoCompactor),
+            Box::new(PytestCompactor),
+            Box::new(GoCompactor),
+            Box::new(JsTestCompactor),
+            Box::new(JsBuildCompactor),
+            Box::new(MakeCompactor),
+            Box::new(LintCompactor),
+            Box::new(PythonInstallCompactor),
+            Box::new(JsInstallCompactor),
+            Box::new(JournalctlCompactor),
+            Box::new(SystemctlCompactor),
+            Box::new(DockerCompactor),
+            Box::new(PsCompactor),
+            Box::new(LogTailCompactor),
         ])
+    }
+
+    pub fn with_level(mut self, level: CompressionLevel) -> Self {
+        self.level = level;
+        self
+    }
+
+    pub fn level(&self) -> CompressionLevel {
+        self.level
     }
 
     /// Compact tries each compactor in order. First match wins.
     /// On error → passthrough with warning log.
     pub fn compact(&self, tool_name: &str, tool_input: &ToolInput, raw: &str) -> Result {
+        if self.level.is_off() {
+            return passthrough(raw);
+        }
+
         let ctx = Context {
             tool_name: tool_name.to_string(),
             tool_input: tool_input.clone(),
+            level: self.level,
         };
         for c in &self.compactors {
             if !c.matches(tool_name, tool_input) {
@@ -59,11 +95,47 @@ impl Registry {
                 }
             }
         }
-        Result {
-            output: raw.to_string(),
-            compactor_name: "passthrough".to_string(),
-            changed: false,
+
+        self.compact_unmatched(tool_name, tool_input, raw)
+    }
+
+    fn compact_unmatched(&self, tool_name: &str, tool_input: &ToolInput, raw: &str) -> Result {
+        if protects_file_body(tool_name, tool_input) {
+            return passthrough(raw);
         }
+
+        let mut out = raw.to_string();
+        let mut name = "passthrough";
+        if self.level.normalize_unmatched() {
+            let normalized = normalize_output(raw);
+            if normalized.len() <= raw.len() && normalized != raw {
+                out = normalized;
+                name = "normalize";
+            }
+        }
+        if self.level.truncate_unmatched() {
+            let truncated = truncate_unmatched(&out, self.level);
+            if truncated.len() <= raw.len() && truncated != out {
+                out = truncated;
+                name = "truncate";
+            }
+        }
+        if out.len() > raw.len() {
+            return passthrough(raw);
+        }
+        Result {
+            changed: out != raw,
+            output: out,
+            compactor_name: name.to_string(),
+        }
+    }
+}
+
+fn passthrough(raw: &str) -> Result {
+    Result {
+        output: raw.to_string(),
+        compactor_name: "passthrough".to_string(),
+        changed: false,
     }
 }
 

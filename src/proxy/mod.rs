@@ -2,6 +2,7 @@ mod bash_read_range;
 mod codex_auth;
 mod dump;
 mod envelope;
+mod exec_js;
 mod proxy;
 mod session;
 
