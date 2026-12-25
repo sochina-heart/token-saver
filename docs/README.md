@@ -1,0 +1,33 @@
+# Token Saver 文档导航
+
+本目录按职责组织项目文档；项目入口见 [README](../README.md)。
+
+## 使用与运维
+
+| 文档 | 内容 |
+|---|---|
+| [使用示例](guides/usage.md) | 启动、健康检查、执行 Codex 任务、查看压缩统计、CLI 帮助 |
+| [配置](guides/configuration.md) | 配置文件、CLI 参数、压缩级别、Codex 认证 |
+| [已内置的压缩器](guides/compactors.md) | 命令覆盖范围与复合命令分段压缩 |
+| [systemd 用户服务](guides/systemd-user.md) | Linux 用户目录安装、systemd 单元与日常管理 |
+| [日志与调试](guides/logging-debugging.md) | JSONL 记录、健康检查、调试转储 |
+| [开发](guides/development.md) | 格式、测试与发布构建命令 |
+
+## 需求与实现
+
+| 文档 | 内容 |
+|---|---|
+| [命令覆盖需求](requirements-command-coverage.md) | 尚未实现的 P1/P2 命令、明确透传的边界与压缩行为规则 |
+| [复合命令分段压缩](plans/2026-12-25-compound-command-compaction.md) | 需求背景、使用场景、范围、验收标准与实现记录 |
+
+## 发布
+
+| 文档 | 内容 |
+|---|---|
+| [版本说明](release-notes.md) | 当前版本内容与版本号规则 |
+
+## 维护约定
+
+- 新增文档先判断职责，放入 `guides/`、`plans/` 等对应目录；文件名按主题或日期命名，不强制统一前缀
+- 根 [README](../README.md) 只保留项目概览、工作方式、快速开始和索引入口；操作细节写入本目录
+- 新增、移动或重命名文档时，同步更新本索引和根 README 的文档表，并校验相对链接

@@ -72,3 +72,7 @@ RTK 还覆盖 `aws`、`gcloud`、`terraform`、`helm`、`ansible-playbook`、`do
 - Codex 工具归一化：`src/proxy/proxy.rs` 中的 `normalize_responses_tool_use`
 - 复合命令分段压缩需求与实现记录：[docs/plans/2026-12-25-compound-command-compaction.md](plans/2026-12-25-compound-command-compaction.md)
 - RTK 命令覆盖说明：本机 RTK 源码树中的 `docs/guide/resources/what-rtk-covers.md`
+
+---
+
+返回 [文档索引](README.md) · [项目 README](../README.md)

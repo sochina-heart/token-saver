@@ -35,3 +35,7 @@
 发行版本号写在仓库根目录的 `VERSION` 文件中，格式为 `YYYY.MM.DD.HH.MM.SS`。`--version` 和 `GET /health` 都使用这个版本号。
 
 尚未实现的 P1 / P2 命令与后续实施顺序见 [docs/requirements-command-coverage.md](../requirements-command-coverage.md)，复合命令分段压缩需求与实现记录见 [docs/plans/2026-12-25-compound-command-compaction.md](../plans/2026-12-25-compound-command-compaction.md)。
+
+---
+
+返回 [文档索引](../README.md) · [项目 README](../../README.md)

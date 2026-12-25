@@ -57,6 +57,8 @@ eval "$(./target/release/token-saver env --port 8081)"
 
 ## 文档
 
+完整文档导航见 [docs/README.md](docs/README.md)。
+
 | 文档 | 内容 |
 |---|---|
 | [使用示例](docs/guides/usage.md) | 启动、健康检查、执行 Codex 任务、查看压缩统计、CLI 帮助 |

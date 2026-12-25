@@ -59,3 +59,7 @@ tail -n 1 ~/.cache/token-saver/proxy.jsonl | jq \
 ./target/release/token-saver env --help
 ./target/release/token-saver --version
 ```
+
+---
+
+返回 [文档索引](../README.md) · [项目 README](../../README.md)

@@ -28,3 +28,7 @@ ls /tmp/token-saver-dump
 # 对比压缩前后内容
 diff -u /tmp/token-saver-dump/*.orig.txt /tmp/token-saver-dump/*.comp.txt
 ```
+
+---
+
+返回 [文档索引](../README.md) · [项目 README](../../README.md)

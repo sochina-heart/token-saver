@@ -57,3 +57,7 @@ journalctl --user -u token-saver.service -f
 用户级服务默认在用户登录后启动；如需开机即运行（无需登录），执行 `loginctl enable-linger $USER`。
 
 更新版本时重新构建并执行 `install -Dm755 target/release/token-saver ~/.local/bin/token-saver`，再重启服务即可。
+
+---
+
+返回 [文档索引](../README.md) · [项目 README](../../README.md)

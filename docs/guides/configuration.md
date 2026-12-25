@@ -29,3 +29,7 @@ token-saver --version
 ```
 
 Codex 订阅登录的用户信息会尝试从 `$CODEX_HOME/auth.json`（默认 `~/.codex/auth.json`）读取。
+
+---
+
+返回 [文档索引](../README.md) · [项目 README](../../README.md)
