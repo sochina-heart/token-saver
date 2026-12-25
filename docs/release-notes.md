@@ -1,9 +1,10 @@
-# token-saver 2026.12.25.22.46.20
+# token-saver 2026.12.26.00.05.32
 
 面向 Codex CLI 的本地压缩代理。
 
 ## 本版内容
 
+- 新增 `echo ---` / `echo ===` 分隔的复合命令分段压缩：按分隔线切开输出，对每段分别匹配现有压缩器并原样拼回分隔线；标记缺失/错位或不安全 shell 形式整段透传，单段异常或膨胀回退原文。
 - 压缩级别 `0` 到 `4`，默认 `2`。CLI `--level` 覆盖配置文件。
 - P0 命令压缩：git、ls、grep/rg、find、tree、Maven/mvnd、Gradle、Cargo、pytest、Go、JS 测试与构建、make、lint、pip/uv 安装，以及 journalctl、systemctl、docker/podman、ps、日志型 tail。
 - 识别 Codex `exec_command` 信封和可抽出命令的 MCP 远程 shell。
