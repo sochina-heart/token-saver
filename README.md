@@ -55,6 +55,65 @@ eval "$(./target/release/token-saver env --port 8081)"
 
 然后照常运行 `codex`。
 
+## 作为 systemd 用户服务运行（Linux）
+
+长期使用时建议把二进制安装到用户目录，并交给 systemd 管理：
+
+1. 安装二进制并写入配置：
+
+```bash
+install -Dm755 target/release/token-saver ~/.local/bin/token-saver
+mkdir -p ~/.config/token-saver
+cat > ~/.config/token-saver/config.json <<'EOF'
+{
+  "upstream": "http://127.0.0.1:3425",
+  "port": 8082,
+  "verbose": false,
+  "dump_dir": ""
+}
+EOF
+```
+
+`upstream` 和 `port` 按实际环境修改，`port` 不能与已有服务冲突。
+
+2. 创建用户服务单元 `~/.config/systemd/user/token-saver.service`：
+
+```ini
+[Unit]
+Description=token-saver -- Codex/Claude tool-output compaction proxy
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=%h/.local/bin/token-saver --config %h/.config/token-saver/config.json
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target
+```
+
+3. 启用并启动：
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now token-saver.service
+systemctl --user status token-saver.service
+curl -s http://127.0.0.1:8082/health
+```
+
+4. 日常管理：
+
+```bash
+systemctl --user restart token-saver.service
+systemctl --user stop token-saver.service
+journalctl --user -u token-saver.service -f
+```
+
+用户级服务默认在用户登录后启动；如需开机即运行（无需登录），执行 `loginctl enable-linger $USER`。
+
+更新版本时重新构建并执行 `install -Dm755 target/release/token-saver ~/.local/bin/token-saver`，再重启服务即可。
+
 ## 使用示例
 
 ### 启动、健康检查并执行 Codex 任务
