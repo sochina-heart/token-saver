@@ -1,4 +1,4 @@
-# token-saver 2026.12.25.22.22.23
+# token-saver 2026.12.25.22.46.20
 
 面向 Codex CLI 的本地压缩代理。
 
@@ -13,4 +13,4 @@
 
 发行版本号取仓库根目录 `VERSION`，格式为 `YYYY.MM.DD.HH.MM.SS`。
 
-推送该格式的标签后，GitHub Actions 会自动构建并发布 Linux x86_64、Windows x86_64 和 macOS arm64 安装包。
+推送该格式的标签后，GitHub Actions 会自动构建并发布 Linux x86_64 和 Windows x86_64 安装包。

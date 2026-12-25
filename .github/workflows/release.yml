@@ -19,9 +19,6 @@ jobs:
           - os: ubuntu-latest
             os_tag: Linux
             arch_tag: x86_64
-          - os: macos-latest
-            os_tag: Darwin
-            arch_tag: arm64
           - os: windows-latest
             os_tag: Windows
             arch_tag: x86_64
