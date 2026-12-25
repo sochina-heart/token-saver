@@ -2302,3 +2302,235 @@ fn newline_compound_commands_passthrough() {
     assert_eq!(res.compactor_name, "passthrough");
     assert_eq!(res.output, raw);
 }
+
+fn compound_git_status() -> String {
+    let mut s = String::from(
+        "On branch main\nYour branch is up to date with 'origin/main'.\n\nChanges not staged for commit:\n  (use \"git add <file>...\" to update what will be committed)\n",
+    );
+    for i in 0..30 {
+        s.push_str(&format!("\tmodified:   src/file{:02}.go\n", i));
+    }
+    s
+}
+
+fn compound_ls() -> String {
+    let mut s = String::from("total 120\n");
+    for i in 0..120 {
+        s.push_str(&format!(
+            "-rw-r--r-- 1 u g 100 Apr 1 10:00 file{:03}.txt\n",
+            i
+        ));
+    }
+    s
+}
+
+#[test]
+fn compound_echo_separated_commands_compact_per_segment() {
+    let git = compound_git_status();
+    let ls = compound_ls();
+    let raw = format!("{}---\n{}", git, ls);
+    let res = compact_at(2, "git status; echo ---; ls -la", &raw);
+    assert_eq!(res.compactor_name, "compound");
+    assert!(res.changed);
+    assert!(res.output.len() < raw.len());
+    let expected = format!(
+        "{}---\n{}",
+        compact_at(2, "git status", &git).output,
+        compact_at(2, "ls -la", &ls).output
+    );
+    assert_eq!(res.output, expected);
+    assert!(!res.output.contains("(use \"git add"));
+
+    let raw = format!("{}===\n{}", git, ls);
+    let res = compact_at(2, "git status && echo === && ls -la", &raw);
+    assert_eq!(res.compactor_name, "compound");
+    assert_eq!(res.output, expected.replace("---\n", "===\n"));
+
+    let raw = format!("{}---\n{}", git, ls);
+    let res = compact_at(2, "cd /repo && git status; echo ---; ls -la", &raw);
+    assert_eq!(res.compactor_name, "compound");
+    assert_eq!(res.output, expected);
+}
+
+#[test]
+fn compound_keeps_protected_file_read_segment() {
+    let git = compound_git_status();
+    let file_body = format!(
+        "pub fn main() {{\n{}}}\n",
+        "    println!(\"line\");\n".repeat(100)
+    );
+    let raw = format!("{}---\n{}", git, file_body);
+    for level in [2, 4] {
+        let res = compact_at(level, "git status; echo ---; cat src/main.rs", &raw);
+        assert_eq!(res.compactor_name, "compound", "level {}", level);
+        assert_eq!(
+            res.output,
+            format!(
+                "{}---\n{}",
+                compact_at(level, "git status", &git).output,
+                file_body
+            ),
+            "level {}",
+            level
+        );
+    }
+}
+
+#[test]
+fn compound_split_failure_passthrough() {
+    let git = compound_git_status();
+    let ls = compound_ls();
+    let raw = format!("{}{}", git, ls);
+    let res = compact_at(2, "git status; echo ---; ls -la", &raw);
+    assert_eq!(res.compactor_name, "passthrough");
+    assert_eq!(res.output, raw);
+
+    let raw = format!("{}---\n{}---\n", git, ls);
+    let res = compact_at(2, "git status; echo ---; ls -la", &raw);
+    assert_eq!(res.compactor_name, "passthrough");
+    assert_eq!(res.output, raw);
+}
+
+#[test]
+fn compound_multiple_markers_in_order() {
+    let git = compound_git_status();
+    let ls = compound_ls();
+    let raw = format!("{}---\n{}===\n{}", git, ls, git);
+    let res = compact_at(
+        2,
+        "git status; echo ---; ls -la; echo ===; git status",
+        &raw,
+    );
+    assert_eq!(res.compactor_name, "compound");
+    assert_eq!(
+        res.output,
+        format!(
+            "{}---\n{}===\n{}",
+            compact_at(2, "git status", &git).output,
+            compact_at(2, "ls -la", &ls).output,
+            compact_at(2, "git status", &git).output
+        )
+    );
+    assert!(res.output.len() < raw.len());
+}
+
+#[test]
+fn compound_unmatched_segment_uses_level_rules() {
+    let git = compound_git_status();
+    let long_log: String = (0..100)
+        .map(|i| format!("info: plain line {}\n", i))
+        .collect();
+    let raw = format!("{}---\n{}", long_log, git);
+    let cmd = "echo start; echo ---; git status";
+
+    let res = compact_at(2, cmd, &raw);
+    assert_eq!(res.compactor_name, "compound");
+    assert!(res.output.starts_with(&long_log));
+    assert!(res.output.contains("\n---\n"));
+    assert!(!res.output.contains("(use \"git add"));
+
+    let res = compact_at(4, cmd, &raw);
+    assert_eq!(res.compactor_name, "compound");
+    assert!(res.output.contains("... omitted "));
+    assert!(res.output.contains("\n---\n"));
+    assert!(!res.output.contains("(use \"git add"));
+    assert!(res.output.len() < raw.len());
+}
+
+struct SegmentErrorCompactor;
+
+impl Compactor for SegmentErrorCompactor {
+    fn name(&self) -> &'static str {
+        "boom"
+    }
+
+    fn matches(&self, tool_name: &str, tool_input: &ToolInput) -> bool {
+        tool_name == "Bash" && extract_command_str(tool_input).trim() == "git status"
+    }
+
+    fn compact(&self, _raw: &str, _ctx: &Context) -> std::result::Result<String, String> {
+        Err("boom".to_string())
+    }
+}
+
+struct ExpandCompactor;
+
+impl Compactor for ExpandCompactor {
+    fn name(&self) -> &'static str {
+        "expand"
+    }
+
+    fn matches(&self, tool_name: &str, tool_input: &ToolInput) -> bool {
+        tool_name == "Bash" && extract_command_str(tool_input).trim() == "ls -la"
+    }
+
+    fn compact(&self, raw: &str, _ctx: &Context) -> std::result::Result<String, String> {
+        Ok(format!("{}{}", raw, "x".repeat(1000)))
+    }
+}
+
+#[test]
+fn compound_segment_compactor_error_keeps_raw_chunk() {
+    let git = compound_git_status();
+    let ls = compound_ls();
+    let raw = format!("{}---\n{}", git, ls);
+    let registry = Registry::new(vec![Box::new(SegmentErrorCompactor), Box::new(LsCompactor)]);
+    let input = json!({"command": "git status; echo ---; ls -la"})
+        .as_object()
+        .unwrap()
+        .clone();
+    let res = registry.compact("Bash", &input, &raw);
+    assert_eq!(res.compactor_name, "compound");
+    assert_eq!(
+        res.output,
+        format!("{}---\n{}", git, compact_at(2, "ls -la", &ls).output)
+    );
+    assert!(res.changed);
+}
+
+#[test]
+fn compound_segment_expansion_keeps_raw_chunk() {
+    let git = compound_git_status();
+    let ls = compound_ls();
+    let raw = format!("{}---\n{}", git, ls);
+    let registry = Registry::new(vec![
+        Box::new(ExpandCompactor),
+        Box::new(GitStatusCompactor),
+    ]);
+    let input = json!({"command": "git status; echo ---; ls -la"})
+        .as_object()
+        .unwrap()
+        .clone();
+    let res = registry.compact("Bash", &input, &raw);
+    assert_eq!(res.compactor_name, "compound");
+    assert_eq!(
+        res.output,
+        format!("{}---\n{}", compact_at(2, "git status", &git).output, ls)
+    );
+    assert!(res.changed);
+    assert!(res.output.len() < raw.len());
+}
+
+#[test]
+fn compound_level_zero_passthrough() {
+    let git = compound_git_status();
+    let ls = compound_ls();
+    let raw = format!("{}---\n{}", git, ls);
+    let res = compact_at(0, "git status; echo ---; ls -la", &raw);
+    assert_eq!(res.compactor_name, "passthrough");
+    assert_eq!(res.output, raw);
+}
+
+#[test]
+fn compound_empty_output_segment_aligns_and_compacts_later_segment() {
+    let ls = compound_ls();
+    let raw = format!("---\n{}", ls);
+    let res = compact_at(2, "true; echo ---; ls -la", &raw);
+    assert_eq!(res.compactor_name, "compound");
+    assert_eq!(
+        res.output,
+        format!("---\n{}", compact_at(2, "ls -la", &ls).output)
+    );
+    assert!(res.changed);
+    assert!(res.output.len() < raw.len());
+}

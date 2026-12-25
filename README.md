@@ -231,7 +231,7 @@ Codex 订阅登录的用户信息会尝试从 `$CODEX_HOME/auth.json`（默认 `
 
 ## 已内置的压缩器
 
-针对 Bash 命令输出。code mode 的 `exec` 会先抽出单条 `exec_command` 或可识别的 MCP 远程 shell 命令，再走同一套压缩器。只有单一生产者会压缩；`cd <dir> &&`、环境变量赋值和 `rtk` 前缀可以保留。其余 `;` / `&&` / `||` 复合命令透传。
+针对 Bash 命令输出。code mode 的 `exec` 会先抽出单条 `exec_command` 或可识别的 MCP 远程 shell 命令，再走同一套压缩器。单一生产者直接压缩；`cd <dir> &&`、环境变量赋值和 `rtk` 前缀可以保留。用 `echo ---` / `echo ===` 分隔的复合命令会按分隔线切开，对每段分别匹配压缩器后再原样拼回分隔线；输出中找不到对应分隔线或段数对不上时整段透传（级别 3/4 仍按未匹配规则清理）。
 
 - `git status`（跳过 `--porcelain` / `-s` 等机器可读格式）
 - `git diff`、`git show`

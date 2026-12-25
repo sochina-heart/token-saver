@@ -69,34 +69,96 @@ impl Registry {
             tool_input: tool_input.clone(),
             level: self.level,
         };
+        if let Some(res) = self.compact_with_known(tool_name, tool_input, raw, &ctx) {
+            return res;
+        }
+        if let Some(res) = self.compact_compound(tool_name, tool_input, raw) {
+            return res;
+        }
+
+        self.compact_unmatched(tool_name, tool_input, raw)
+    }
+
+    fn compact_with_known(
+        &self,
+        tool_name: &str,
+        tool_input: &ToolInput,
+        raw: &str,
+        ctx: &Context,
+    ) -> Option<Result> {
         for c in &self.compactors {
             if !c.matches(tool_name, tool_input) {
                 continue;
             }
-            match c.compact(raw, &ctx) {
+            return Some(match c.compact(raw, ctx) {
                 Err(err) => {
                     eprintln!("compactor {} error: {} (passthrough)", c.name(), err);
-                    return Result {
+                    Result {
                         output: raw.to_string(),
                         compactor_name: format!("{}/error", c.name()),
                         changed: false,
-                    };
+                    }
                 }
                 Ok(mut out) => {
                     if out.len() > raw.len() {
                         out = raw.to_string();
                     }
                     let changed = out != raw;
-                    return Result {
+                    Result {
                         output: out,
                         compactor_name: c.name().to_string(),
                         changed,
-                    };
+                    }
                 }
+            });
+        }
+        None
+    }
+
+    fn compact_compound(
+        &self,
+        tool_name: &str,
+        tool_input: &ToolInput,
+        raw: &str,
+    ) -> Option<Result> {
+        if tool_name != "Bash" {
+            return None;
+        }
+        let cmd = super::match_cmd::extract_command_str(tool_input);
+        let plan = super::compound::parse_compound_command(cmd)?;
+        let split = super::compound::split_compound_output(raw, &plan.markers)?;
+
+        let mut out = String::with_capacity(raw.len());
+        let mut changed = false;
+        for (i, seg_cmd) in plan.commands.iter().enumerate() {
+            let chunk = &split.chunks[i];
+            let mut seg_input = tool_input.clone();
+            seg_input.insert("command".to_string(), Value::String(seg_cmd.clone()));
+            let seg_ctx = Context {
+                tool_name: tool_name.to_string(),
+                tool_input: seg_input.clone(),
+                level: self.level,
+            };
+            let seg_res = match self.compact_with_known(tool_name, &seg_input, chunk, &seg_ctx) {
+                Some(res) => res,
+                None => self.compact_unmatched(tool_name, &seg_input, chunk),
+            };
+            if seg_res.output != *chunk {
+                changed = true;
+            }
+            out.push_str(&seg_res.output);
+            if i < split.separators.len() {
+                out.push_str(&split.separators[i]);
             }
         }
-
-        self.compact_unmatched(tool_name, tool_input, raw)
+        if out.len() > raw.len() {
+            return Some(passthrough(raw));
+        }
+        Some(Result {
+            changed: changed && out != raw,
+            output: out,
+            compactor_name: "compound".to_string(),
+        })
     }
 
     fn compact_unmatched(&self, tool_name: &str, tool_input: &ToolInput, raw: &str) -> Result {

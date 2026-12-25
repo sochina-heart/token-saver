@@ -19,6 +19,7 @@ mod compact_maven;
 mod compact_ops;
 mod compact_pytest;
 mod compact_tree;
+mod compound;
 mod filter;
 pub mod level;
 pub mod match_cmd;

@@ -1255,3 +1255,138 @@ fn direct_mode_exec_command_mvn_compacts() {
     assert!(!got.contains("Downloading from "), "{}", got);
     assert!(got.len() < raw.len());
 }
+
+#[test]
+fn direct_mode_compound_echo_separated_compacts() {
+    let p = new_test_proxy("https://example.com");
+    let git = git_status_output();
+    let mut ls = String::from("total 120\n");
+    for i in 0..120 {
+        ls.push_str(&format!(
+            "-rw-r--r-- 1 u g 100 Apr 1 10:00 file{:03}.txt\n",
+            i
+        ));
+    }
+    let raw = format!("{}---\n{}", git, ls);
+    let (body, entry) = responses_request(
+        &p,
+        json!({
+            "model": "gpt-5.4",
+            "input": [
+                {"type": "function_call", "call_id": "call_compound",
+                 "name": "exec_command",
+                 "arguments": r#"{"cmd":"git status; echo ---; ls -la"}"#},
+                {"type": "function_call_output", "call_id": "call_compound", "output": raw}
+            ]
+        }),
+    );
+    let entry = entry.expect("entry");
+    assert_eq!(entry.tool_results[0].tool_name, "Bash");
+    assert_eq!(entry.tool_results[0].compactor, "compound");
+    assert!(entry.tool_results[0].compacted_chars < entry.tool_results[0].original_chars);
+    let got = responses_output_text(&body);
+    assert!(got.contains("---\n"), "{}", got);
+    assert!(!got.contains("(use \"git add"), "{}", got);
+    assert!(got.len() < raw.len());
+}
+
+#[test]
+fn compound_inside_codex_envelope_compacts_body_only() {
+    let p = new_test_proxy("https://example.com");
+    let git = git_status_output();
+    let mut ls = String::from("total 120\n");
+    for i in 0..120 {
+        ls.push_str(&format!(
+            "-rw-r--r-- 1 u g 100 Apr 1 10:00 file{:03}.txt\n",
+            i
+        ));
+    }
+    let raw = format!(
+        "Chunk ID: abc123\nWall time: 0.05 seconds\nProcess exited with code 0\nOriginal token count: 99\nOutput:\n{}---\n{}",
+        git, ls
+    );
+    let (body, entry) = responses_request(
+        &p,
+        json!({
+            "model": "gpt-5.4",
+            "input": [
+                {"type": "function_call", "call_id": "call_env_compound",
+                 "name": "exec_command",
+                 "arguments": r#"{"cmd":"git status; echo ---; ls -la"}"#},
+                {"type": "function_call_output", "call_id": "call_env_compound", "output": raw}
+            ]
+        }),
+    );
+    let entry = entry.expect("entry");
+    assert_eq!(entry.tool_results[0].compactor, "compound");
+    let got = responses_output_text(&body);
+    assert!(got.starts_with("Chunk ID: abc123\n"), "{}", got);
+    assert!(got.contains("Output:\n"), "{}", got);
+    assert!(got.contains("---\n"), "{}", got);
+    assert!(!got.contains("(use \"git add"), "{}", got);
+    assert!(got.len() < raw.len());
+}
+
+#[test]
+fn mcp_shell_compound_echo_separated_compacts() {
+    let p = new_test_proxy("https://example.com");
+    let git = git_status_output();
+    let mut ls = String::from("total 120\n");
+    for i in 0..120 {
+        ls.push_str(&format!(
+            "-rw-r--r-- 1 u g 100 Apr 1 10:00 file{:03}.txt\n",
+            i
+        ));
+    }
+    let inner = format!("stdout:\n{}===\n{}", git, ls);
+    let raw = serde_json::to_string(&json!({
+        "content": [{"type": "text", "text": inner}]
+    }))
+    .unwrap();
+    let (body, entry) = responses_request(
+        &p,
+        json!({
+            "model": "gpt-5.4",
+            "input": [
+                {"type": "function_call", "call_id": "call_mcp_compound",
+                 "name": "mcp__opsmaxx__execute_command",
+                 "arguments": r#"{"command":"git status; echo ===; ls -la"}"#},
+                {"type": "function_call_output", "call_id": "call_mcp_compound", "output": raw}
+            ]
+        }),
+    );
+    let entry = entry.expect("entry");
+    assert_eq!(entry.tool_results[0].compactor, "compound");
+    let got = responses_output_text(&body);
+    let parsed: Value = serde_json::from_str(&got).unwrap();
+    let text = parsed["content"][0]["text"].as_str().unwrap();
+    assert!(text.contains("stdout:\n"), "{}", got);
+    assert!(text.contains("===\n"), "{}", got);
+    assert!(!text.contains("(use \"git add"), "{}", got);
+    assert!(got.len() < raw.len());
+}
+
+#[test]
+fn code_mode_single_compound_command_compacts() {
+    let p = new_test_proxy("https://example.com");
+    let git = git_status_output();
+    let mut ls = String::from("total 120\n");
+    for i in 0..120 {
+        ls.push_str(&format!(
+            "-rw-r--r-- 1 u g 100 Apr 1 10:00 file{:03}.txt\n",
+            i
+        ));
+    }
+    let raw = format!("{}---\n{}", git, ls);
+    let (body, entry) = code_mode_request(
+        &p,
+        r#"const r = await tools.exec_command({"cmd":"git status; echo ---; ls -la"});"#,
+        &raw,
+    );
+    let entry = entry.expect("entry");
+    assert_eq!(entry.tool_results[0].compactor, "compound");
+    let got = responses_output_text(&body);
+    assert!(got.contains("---\n"), "{}", got);
+    assert!(!got.contains("(use \"git add"), "{}", got);
+    assert!(got.len() < raw.len());
+}

@@ -1,6 +1,6 @@
 # Codex 命令覆盖需求
 
-本文只保留尚未完成的需求。P0 压缩器、前置匹配和压缩级别已经实现。
+本文只保留尚未完成的需求。P0 压缩器、前置匹配、压缩级别和 `echo ---` / `echo ===` 分隔的复合命令分段压缩已经实现。
 
 ## 1. 范围约束
 
@@ -44,7 +44,7 @@ RTK 还覆盖 `aws`、`gcloud`、`terraform`、`helm`、`ansible-playbook`、`do
 | 网页搜索 | `web.run` 一类结果 | 不做网页压缩 |
 | 机器可读短格式 | `git status --porcelain`、`pytest --collect-only -q` 若输出已短 | 再压收益低，且容易破坏可解析性 |
 | 诊断开关 | `mvn -X`、`cargo build -vv`、`pytest -vv` | 用户或模型在要完整诊断 |
-| 无法判定生产者的复合命令 | `cmd1; cmd2; cmd3` | 误匹配会丢内容 |
+| 没有 `echo ---` / `echo ===` 分隔标记的复合命令 | `cmd1; cmd2; cmd3` | 无法可靠切分输出，误匹配会丢内容 |
 | 抽不出命令的 MCP 远程调用 | 参数里没有远端 shell 命令 | 无法选择压缩器 |
 
 ## 3. 压缩行为的共同规则
@@ -64,7 +64,6 @@ RTK 还覆盖 `aws`、`gcloud`、`terraform`、`helm`、`ansible-playbook`、`do
 ## 4. 后续实施顺序
 
 - 按项目需要做 P1、P2。
-- 复合命令分段压缩：把 `echo ---` / `echo ===` 分隔的复合输出切开，再对每一段分别压缩；切开失败时整段透传。
 
 ## 5. 参考
 
