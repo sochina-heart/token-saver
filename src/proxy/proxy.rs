@@ -1,0 +1,923 @@
+use axum::body::Body;
+use axum::extract::Request;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use serde_json::{json, Map, Value};
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use crate::compact::{Registry, ToolInput};
+use crate::telemetry::{Entry, Logger, ReadRange, ToolResult};
+
+use super::bash_read_range::parse_bash_read_range;
+use super::codex_auth::{is_codex_subscription_upstream, CodexAuthSource};
+use super::dump::dump_artifact;
+use super::envelope::split_codex_envelope;
+use super::session::turn_index;
+
+pub const ANTHROPIC_API: &str = "https://api.anthropic.com";
+pub const OPENAI_API: &str = "https://api.openai.com";
+pub const CODEX_API: &str = "https://codex.openai.com";
+
+pub struct Config {
+    pub upstream: String,
+    pub verbose: bool,
+    pub logger: Arc<Logger>,
+    pub registry: Arc<Registry>,
+    pub dump_dir: String,
+}
+
+pub struct Proxy {
+    pub(crate) cfg: Config,
+    client: reqwest::Client,
+    pub(crate) codex_auth: Option<CodexAuthSource>,
+}
+
+impl Proxy {
+    pub fn new(cfg: Config) -> Self {
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(300))
+            .build()
+            .unwrap_or_else(|_| reqwest::Client::new());
+        Self {
+            cfg,
+            client,
+            codex_auth: CodexAuthSource::new(),
+        }
+    }
+
+    pub async fn handle_request(&self, req: Request) -> Response {
+        let (parts, body) = req.into_parts();
+        let method = parts.method.to_string();
+        let path = parts.uri.path().to_string();
+        let query = parts.uri.query().unwrap_or("").to_string();
+        let headers = parts.headers;
+
+        let upstream = self.resolve_upstream(&path, &headers);
+        if upstream.is_empty() {
+            return error_response(
+                StatusCode::BAD_GATEWAY,
+                "cannot detect upstream API; set --upstream or use proper auth headers",
+            );
+        }
+
+        let body_bytes = match axum::body::to_bytes(body, usize::MAX).await {
+            Ok(b) => b,
+            Err(_) => {
+                return error_response(StatusCode::BAD_REQUEST, "failed to read request body")
+            }
+        };
+
+        let content_type = headers
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let (new_body, entry) = self.process_request(&body_bytes, &method, &path, content_type);
+
+        let mut upstream_url = format!("{}{}", upstream, path);
+        if !query.is_empty() {
+            upstream_url.push('?');
+            upstream_url.push_str(&query);
+        }
+
+        let req_method = match reqwest::Method::from_bytes(method.as_bytes()) {
+            Ok(m) => m,
+            Err(_) => {
+                return error_response(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "failed to create upstream request",
+                )
+            }
+        };
+
+        let mut up_headers = reqwest::header::HeaderMap::new();
+        for key in headers.keys() {
+            let lower = key.as_str().to_ascii_lowercase();
+            if lower == "host"
+                || lower == "connection"
+                || lower == "transfer-encoding"
+                || lower == "content-length"
+            {
+                continue;
+            }
+            for v in headers.get_all(key) {
+                if let (Ok(name), Ok(val)) = (
+                    reqwest::header::HeaderName::from_bytes(key.as_str().as_bytes()),
+                    reqwest::header::HeaderValue::from_bytes(v.as_bytes()),
+                ) {
+                    up_headers.append(name, val);
+                }
+            }
+        }
+
+        if is_codex_subscription_upstream(&upstream) {
+            if let Some(src) = &self.codex_auth {
+                if let Some(auth) = src.load() {
+                    if let Ok(v) = reqwest::header::HeaderValue::from_str(&format!(
+                        "Bearer {}",
+                        auth.access_token
+                    )) {
+                        up_headers.insert(reqwest::header::AUTHORIZATION, v);
+                    }
+                    if !auth.account_id.is_empty() {
+                        if let Ok(v) = reqwest::header::HeaderValue::from_str(&auth.account_id) {
+                            up_headers.insert("chatgpt-account-id", v);
+                        }
+                    }
+                }
+            }
+        }
+
+        if self.cfg.verbose {
+            eprintln!("→ {} {} ({} bytes)", method, upstream_url, new_body.len());
+        }
+
+        let resp = match self
+            .client
+            .request(req_method, &upstream_url)
+            .headers(up_headers)
+            .body(new_body)
+            .send()
+            .await
+        {
+            Ok(r) => r,
+            Err(e) => {
+                return error_response(StatusCode::BAD_GATEWAY, &format!("upstream error: {}", e))
+            }
+        };
+
+        let status_u16 = resp.status().as_u16();
+        let mut resp_headers = HeaderMap::new();
+        for (key, val) in resp.headers().iter() {
+            let lower = key.as_str().to_ascii_lowercase();
+            if lower == "transfer-encoding" || lower == "connection" || lower == "content-length" {
+                continue;
+            }
+            if let (Ok(name), Ok(value)) = (
+                axum::http::HeaderName::from_bytes(key.as_str().as_bytes()),
+                axum::http::HeaderValue::from_bytes(val.as_bytes()),
+            ) {
+                resp_headers.insert(name, value);
+            }
+        }
+
+        let stream = resp.bytes_stream();
+        let body = Body::from_stream(stream);
+        let mut response = Response::new(body);
+        *response.status_mut() =
+            StatusCode::from_u16(status_u16).unwrap_or(StatusCode::BAD_GATEWAY);
+        *response.headers_mut() = resp_headers;
+
+        if self.cfg.verbose {
+            eprintln!("← {}", status_u16);
+        }
+
+        if let Some(e) = entry {
+            if !e.tool_results.is_empty() {
+                self.cfg.logger.log(&e);
+            }
+        }
+
+        response
+    }
+
+    pub(crate) fn resolve_upstream(&self, path: &str, headers: &HeaderMap) -> String {
+        if !self.cfg.upstream.is_empty() {
+            return self.cfg.upstream.trim_end_matches('/').to_string();
+        }
+
+        if path.starts_with("/v1/messages") || path.starts_with("/v1/complete") {
+            return ANTHROPIC_API.to_string();
+        }
+        if path.starts_with("/v1/responses")
+            || path.starts_with("/v1/chat/completions")
+            || path.starts_with("/v1/completions")
+            || path.starts_with("/v1/embeddings")
+        {
+            let auth = headers
+                .get("authorization")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("");
+            if auth.starts_with("Bearer sk-") || auth.starts_with("Bearer sess-") {
+                return OPENAI_API.to_string();
+            }
+            if let Some(src) = &self.codex_auth {
+                if let Some(a) = src.load() {
+                    if !a.access_token.is_empty() {
+                        return CODEX_API.to_string();
+                    }
+                }
+            }
+            return OPENAI_API.to_string();
+        }
+
+        if headers
+            .get("x-api-key")
+            .and_then(|v| v.to_str().ok())
+            .map(|v| !v.is_empty())
+            .unwrap_or(false)
+        {
+            return ANTHROPIC_API.to_string();
+        }
+        let auth = headers
+            .get("authorization")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if auth.starts_with("Bearer ") {
+            return OPENAI_API.to_string();
+        }
+        String::new()
+    }
+
+    pub(crate) fn process_request(
+        &self,
+        body: &[u8],
+        method: &str,
+        path: &str,
+        content_type: &str,
+    ) -> (Vec<u8>, Option<Entry>) {
+        if method != "POST" || !content_type.contains("json") {
+            return (body.to_vec(), None);
+        }
+        let mut req: Value = match serde_json::from_slice(body) {
+            Ok(v) => v,
+            Err(_) => return (body.to_vec(), None),
+        };
+
+        let mut entry = Entry {
+            timestamp: now_unix(),
+            path: path.to_string(),
+            turn_index: turn_index(&req),
+            ..Default::default()
+        };
+
+        let has_messages = req
+            .get("messages")
+            .and_then(Value::as_array)
+            .map(|a| !a.is_empty())
+            .unwrap_or(false);
+        let has_input = req
+            .get("input")
+            .and_then(Value::as_array)
+            .map(|a| !a.is_empty())
+            .unwrap_or(false);
+
+        let modified = if has_messages {
+            let messages = req
+                .get_mut("messages")
+                .and_then(Value::as_array_mut)
+                .unwrap();
+            let tool_use_map = build_tool_use_map(messages);
+            self.process_messages_request(messages, &tool_use_map, &mut entry)
+        } else if has_input {
+            let input = req.get_mut("input").and_then(Value::as_array_mut).unwrap();
+            let tool_use_map = build_responses_tool_use_map(input);
+            self.process_responses_request(input, &tool_use_map, &mut entry)
+        } else {
+            return (body.to_vec(), None);
+        };
+
+        for tr in &entry.tool_results {
+            entry.total_original += tr.original_chars;
+            entry.total_compacted += tr.compacted_chars;
+        }
+        if entry.total_original > 0 {
+            entry.total_saving_pct =
+                100 - (entry.total_compacted as i64 * 100 / entry.total_original as i64);
+        }
+
+        if !modified {
+            return (body.to_vec(), Some(entry));
+        }
+
+        match serde_json::to_vec(&req) {
+            Ok(new_body) => (new_body, Some(entry)),
+            Err(_) => (body.to_vec(), Some(entry)),
+        }
+    }
+
+    fn process_messages_request(
+        &self,
+        messages: &mut Vec<Value>,
+        tool_use_map: &HashMap<String, ToolUse>,
+        entry: &mut Entry,
+    ) -> bool {
+        if tool_use_map.is_empty() {
+            return false;
+        }
+        let new_turn_idx = index_of_new_turn_user_message(messages);
+        let mut modified = false;
+
+        for msg_idx in 0..messages.len() {
+            let is_new_turn = Some(msg_idx) == new_turn_idx;
+            let m = match messages[msg_idx].as_object_mut() {
+                Some(m) => m,
+                None => continue,
+            };
+            if m.get("role").and_then(Value::as_str) != Some("user") {
+                continue;
+            }
+            let content = match m.get_mut("content").and_then(Value::as_array_mut) {
+                Some(c) => c,
+                None => continue,
+            };
+
+            for i in 0..content.len() {
+                let b = match content[i].as_object_mut() {
+                    Some(b) => b,
+                    None => continue,
+                };
+                if b.get("type").and_then(Value::as_str) != Some("tool_result") {
+                    continue;
+                }
+                let tool_use_id = b
+                    .get("tool_use_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let is_error = b.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+                if is_error {
+                    continue;
+                }
+                let tu = match tool_use_map.get(&tool_use_id) {
+                    Some(tu) => tu,
+                    None => continue,
+                };
+                let raw = extract_text_content(b);
+                if raw.is_empty() {
+                    continue;
+                }
+                let result = self.cfg.registry.compact(&tu.name, &tu.input, &raw);
+                let final_out;
+                if result.changed {
+                    final_out = result.output.clone();
+                    set_text_content(b, &final_out);
+                    modified = true;
+                } else {
+                    final_out = raw.clone();
+                }
+                if is_new_turn {
+                    entry.tool_results.push(telemetry_for_final(
+                        &tool_use_id,
+                        tu,
+                        &raw,
+                        &final_out,
+                        &result.compactor_name,
+                    ));
+                    let _ = i;
+                    dump_artifact(
+                        self,
+                        &tool_use_id,
+                        tu,
+                        &raw,
+                        &final_out,
+                        &result.compactor_name,
+                    );
+                }
+            }
+        }
+        modified
+    }
+
+    fn process_responses_request(
+        &self,
+        input: &mut Vec<Value>,
+        tool_use_map: &HashMap<String, ToolUse>,
+        entry: &mut Entry,
+    ) -> bool {
+        if tool_use_map.is_empty() {
+            return false;
+        }
+        let last_call_idx = last_responses_tool_call_index(input);
+        let mut modified = false;
+
+        for item_idx in 0..input.len() {
+            let block = match input[item_idx].as_object_mut() {
+                Some(b) => b,
+                None => continue,
+            };
+            let typ = block.get("type").and_then(Value::as_str).unwrap_or("");
+            if typ != "function_call_output" && typ != "custom_tool_call_output" {
+                continue;
+            }
+            let call_id = block
+                .get("call_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if call_id.is_empty() {
+                continue;
+            }
+            let tu = match tool_use_map.get(&call_id) {
+                Some(tu) => tu,
+                None => continue,
+            };
+            let raw = extract_responses_output_text(block);
+            if raw.is_empty() {
+                continue;
+            }
+            let (header, body, had_envelope) = split_codex_envelope(&raw);
+            let result = self.cfg.registry.compact(&tu.name, &tu.input, &body);
+            let final_out;
+            if result.changed {
+                if had_envelope {
+                    final_out = format!("{}{}", header, result.output);
+                } else {
+                    final_out = result.output.clone();
+                }
+                set_responses_output_text(block, &final_out);
+                modified = true;
+            } else {
+                final_out = raw.clone();
+            }
+            if item_idx as isize > last_call_idx {
+                entry.tool_results.push(telemetry_for_final(
+                    &call_id,
+                    tu,
+                    &raw,
+                    &final_out,
+                    &result.compactor_name,
+                ));
+                dump_artifact(self, &call_id, tu, &raw, &final_out, &result.compactor_name);
+            }
+        }
+        modified
+    }
+}
+
+fn error_response(status: StatusCode, msg: &str) -> Response {
+    (
+        status,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; charset=utf-8",
+        )],
+        format!("{}\n", msg),
+    )
+        .into_response()
+}
+
+fn now_unix() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs() as i64)
+        .unwrap_or(0)
+}
+
+pub fn index_of_new_turn_user_message(messages: &[Value]) -> Option<usize> {
+    if messages.is_empty() {
+        return None;
+    }
+    let last = messages.len() - 1;
+    let m = messages[last].as_object()?;
+    if m.get("role").and_then(Value::as_str) != Some("user") {
+        return None;
+    }
+    let content = m.get("content").and_then(Value::as_array)?;
+    for block in content {
+        if let Some(b) = block.as_object() {
+            if b.get("type").and_then(Value::as_str) == Some("tool_result") {
+                return Some(last);
+            }
+        }
+    }
+    None
+}
+
+pub fn last_responses_tool_call_index(input: &[Value]) -> isize {
+    let mut last: isize = -1;
+    for (i, item) in input.iter().enumerate() {
+        if let Some(b) = item.as_object() {
+            let typ = b.get("type").and_then(Value::as_str).unwrap_or("");
+            if typ == "function_call" || typ == "custom_tool_call" {
+                last = i as isize;
+            }
+        }
+    }
+    last
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct ToolUse {
+    pub name: String,
+    pub input: ToolInput,
+}
+
+const SUMMARY_MAX_LEN: usize = 4096;
+
+pub fn tool_use_summary(tu: &ToolUse) -> String {
+    match tu.name.as_str() {
+        "Bash" => {
+            let cmd = tu
+                .input
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if cmd.len() > SUMMARY_MAX_LEN {
+                let mut end = SUMMARY_MAX_LEN;
+                while !cmd.is_char_boundary(end) {
+                    end -= 1;
+                }
+                return format!("{}...(truncated)", &cmd[..end]);
+            }
+            cmd.to_string()
+        }
+        "Read" => {
+            let path = tu
+                .input
+                .get("file_path")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let (off, has_off) = read_int_input(&tu.input, "offset");
+            let (lim, has_lim) = read_int_input(&tu.input, "limit");
+            if has_off || has_lim {
+                format!("{} offset={} limit={}", path, off, lim)
+            } else {
+                path.to_string()
+            }
+        }
+        "Glob" => {
+            let pattern = tu
+                .input
+                .get("pattern")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let path = tu.input.get("path").and_then(Value::as_str).unwrap_or("");
+            if !path.is_empty() {
+                format!("{} in {}", pattern, path)
+            } else {
+                pattern.to_string()
+            }
+        }
+        "Edit" | "Write" | "MultiEdit" => tu
+            .input
+            .get("file_path")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string(),
+        "Grep" => {
+            let pattern = tu
+                .input
+                .get("pattern")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let path = tu.input.get("path").and_then(Value::as_str).unwrap_or("");
+            format!("{} in {}", pattern, path)
+        }
+        _ => tu.name.clone(),
+    }
+}
+
+pub fn read_int_input(in_map: &ToolInput, key: &str) -> (i64, bool) {
+    match in_map.get(key) {
+        None => (0, false),
+        Some(Value::Number(n)) => {
+            if let Some(i) = n.as_i64() {
+                (i, true)
+            } else if let Some(f) = n.as_f64() {
+                (f as i64, true)
+            } else {
+                (0, false)
+            }
+        }
+        Some(Value::String(s)) => {
+            if s.is_empty() {
+                return (0, false);
+            }
+            if s.bytes().all(|b| b.is_ascii_digit()) {
+                match s.parse::<i64>() {
+                    Ok(n) => (n, true),
+                    Err(_) => (0, false),
+                }
+            } else {
+                (0, false)
+            }
+        }
+        _ => (0, false),
+    }
+}
+
+pub(super) fn int_from_input(v: Option<&Value>) -> i64 {
+    match v {
+        Some(Value::Number(n)) => {
+            if let Some(i) = n.as_i64() {
+                i
+            } else if let Some(f) = n.as_f64() {
+                f as i64
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
+}
+
+pub(super) fn build_tool_use_map(messages: &[Value]) -> HashMap<String, ToolUse> {
+    let mut m = HashMap::new();
+    for msg in messages {
+        let msg_map = match msg.as_object() {
+            Some(o) => o,
+            None => continue,
+        };
+        if msg_map.get("role").and_then(Value::as_str) != Some("assistant") {
+            continue;
+        }
+        let content = match msg_map.get("content").and_then(Value::as_array) {
+            Some(c) => c,
+            None => continue,
+        };
+        for block in content {
+            let b = match block.as_object() {
+                Some(b) => b,
+                None => continue,
+            };
+            if b.get("type").and_then(Value::as_str) != Some("tool_use") {
+                continue;
+            }
+            let id = b.get("id").and_then(Value::as_str).unwrap_or("");
+            let name = b.get("name").and_then(Value::as_str).unwrap_or("");
+            let input = b
+                .get("input")
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            if !id.is_empty() && !name.is_empty() {
+                m.insert(
+                    id.to_string(),
+                    ToolUse {
+                        name: name.to_string(),
+                        input,
+                    },
+                );
+            }
+        }
+    }
+    m
+}
+
+pub(super) fn build_responses_tool_use_map(input: &[Value]) -> HashMap<String, ToolUse> {
+    let mut m = HashMap::new();
+    for item in input {
+        let block = match item.as_object() {
+            Some(b) => b,
+            None => continue,
+        };
+        let typ = block.get("type").and_then(Value::as_str).unwrap_or("");
+        let call_id = block.get("call_id").and_then(Value::as_str).unwrap_or("");
+        if call_id.is_empty() {
+            continue;
+        }
+        match typ {
+            "function_call" => {
+                let name = block.get("name").and_then(Value::as_str).unwrap_or("");
+                let arguments = block.get("arguments").and_then(Value::as_str).unwrap_or("");
+                m.insert(
+                    call_id.to_string(),
+                    normalize_responses_tool_use(name, arguments, ""),
+                );
+            }
+            "custom_tool_call" => {
+                let name = block.get("name").and_then(Value::as_str).unwrap_or("");
+                let input_text = block.get("input").and_then(Value::as_str).unwrap_or("");
+                m.insert(
+                    call_id.to_string(),
+                    normalize_responses_tool_use(name, "", input_text),
+                );
+            }
+            _ => {}
+        }
+    }
+    m
+}
+
+pub(super) fn normalize_responses_tool_use(
+    name: &str,
+    arguments: &str,
+    input_text: &str,
+) -> ToolUse {
+    match name {
+        "exec_command" => {
+            let mut cmd = extract_json_string_field(arguments, "cmd");
+            if cmd.is_empty() {
+                cmd = input_text.to_string();
+            }
+            let mut input = ToolInput::new();
+            input.insert("command".to_string(), Value::String(cmd));
+            ToolUse {
+                name: "Bash".to_string(),
+                input,
+            }
+        }
+        "read_file" | "read" => {
+            let path = extract_json_string_field(arguments, "file_path");
+            let mut input = ToolInput::new();
+            input.insert("file_path".to_string(), Value::String(path));
+            ToolUse {
+                name: "Read".to_string(),
+                input,
+            }
+        }
+        "grep" => {
+            let mut input = ToolInput::new();
+            input.insert(
+                "pattern".to_string(),
+                Value::String(extract_json_string_field(arguments, "pattern")),
+            );
+            input.insert(
+                "path".to_string(),
+                Value::String(extract_json_string_field(arguments, "path")),
+            );
+            ToolUse {
+                name: "Grep".to_string(),
+                input,
+            }
+        }
+        _ => {
+            let mut input = ToolInput::new();
+            if !input_text.is_empty() {
+                input.insert("input".to_string(), Value::String(input_text.to_string()));
+            }
+            ToolUse {
+                name: name.to_string(),
+                input,
+            }
+        }
+    }
+}
+
+pub(super) fn extract_json_string_field(raw: &str, key: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let payload: Value = match serde_json::from_str(raw) {
+        Ok(v) => v,
+        Err(_) => return String::new(),
+    };
+    payload
+        .get(key)
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string()
+}
+
+pub(super) fn telemetry_for_final(
+    id: &str,
+    tu: &ToolUse,
+    raw: &str,
+    final_out: &str,
+    compactor_name: &str,
+) -> ToolResult {
+    let (path, rng) = tool_read_target(tu);
+    let original = raw.len();
+    let compacted = final_out.len();
+    let saving_pct = if original > 0 {
+        100 - (compacted as i64 * 100 / original as i64)
+    } else {
+        0
+    };
+    ToolResult {
+        tool_use_id: id.to_string(),
+        tool_name: tu.name.clone(),
+        input_summary: tool_use_summary(tu),
+        original_chars: original,
+        compacted_chars: compacted,
+        saving_pct,
+        compactor: compactor_name.to_string(),
+        file_path: path,
+        read_range: rng,
+    }
+}
+
+pub fn tool_read_target(tu: &ToolUse) -> (String, Option<ReadRange>) {
+    match tu.name.as_str() {
+        "Read" => {
+            let path = tu
+                .input
+                .get("file_path")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if path.is_empty() {
+                return (String::new(), None);
+            }
+            let offset = int_from_input(tu.input.get("offset"));
+            let limit = int_from_input(tu.input.get("limit"));
+            if offset == 0 && limit == 0 {
+                return (path, None);
+            }
+            let from = if offset <= 0 { 1 } else { offset };
+            let to = if limit > 0 { from + limit - 1 } else { 0 };
+            (path, Some(ReadRange { from, to }))
+        }
+        "Edit" | "Write" | "MultiEdit" => {
+            let path = tu
+                .input
+                .get("file_path")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            (path, None)
+        }
+        "Bash" => {
+            let cmd = tu
+                .input
+                .get("command")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if cmd.is_empty() {
+                return (String::new(), None);
+            }
+            let br = match parse_bash_read_range(cmd) {
+                Some(br) => br,
+                None => return (String::new(), None),
+            };
+            if !br.path.starts_with('/') {
+                return (String::new(), None);
+            }
+            if br.range_from == 0 && br.range_to == 0 {
+                return (br.path, None);
+            }
+            (
+                br.path,
+                Some(ReadRange {
+                    from: br.range_from,
+                    to: br.range_to,
+                }),
+            )
+        }
+        _ => (String::new(), None),
+    }
+}
+
+pub(super) fn extract_text_content(block: &Map<String, Value>) -> String {
+    match block.get("content") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(arr)) => {
+            let mut parts: Vec<String> = Vec::new();
+            for item in arr {
+                if let Some(m) = item.as_object() {
+                    if m.get("type").and_then(Value::as_str) == Some("text") {
+                        if let Some(t) = m.get("text").and_then(Value::as_str) {
+                            parts.push(t.to_string());
+                        }
+                    }
+                }
+            }
+            parts.join("\n")
+        }
+        _ => String::new(),
+    }
+}
+
+pub(super) fn set_text_content(block: &mut Map<String, Value>, new_text: &str) {
+    match block.get("content") {
+        Some(Value::String(_)) => {
+            block.insert("content".to_string(), Value::String(new_text.to_string()));
+        }
+        Some(Value::Array(_)) => {
+            block.insert(
+                "content".to_string(),
+                json!([{"type": "text", "text": new_text}]),
+            );
+        }
+        _ => {}
+    }
+}
+
+pub(super) fn extract_responses_output_text(block: &Map<String, Value>) -> String {
+    match block.get("output") {
+        Some(Value::String(s)) => s.clone(),
+        Some(Value::Array(arr)) => {
+            let mut parts: Vec<String> = Vec::new();
+            for item in arr {
+                if let Some(m) = item.as_object() {
+                    if m.get("type").and_then(Value::as_str) == Some("input_text") {
+                        if let Some(text) = m.get("text").and_then(Value::as_str) {
+                            if !text.is_empty() {
+                                parts.push(text.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+            parts.join("\n")
+        }
+        _ => String::new(),
+    }
+}
+
+pub(super) fn set_responses_output_text(block: &mut Map<String, Value>, new_text: &str) {
+    match block.get("output") {
+        Some(Value::String(_)) => {
+            block.insert("output".to_string(), Value::String(new_text.to_string()));
+        }
+        Some(Value::Array(_)) => {
+            block.insert(
+                "output".to_string(),
+                json!([{"type": "input_text", "text": new_text}]),
+            );
+        }
+        _ => {}
+    }
+}

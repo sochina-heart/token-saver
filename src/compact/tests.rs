@@ -1,0 +1,1571 @@
+use super::match_cmd::*;
+use super::util::*;
+use super::*;
+use serde_json::json;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+
+fn bash_ctx(cmd: &str) -> Context {
+    Context::with_command(cmd)
+}
+
+fn compact_with(c: &dyn Compactor, raw: &str, cmd: &str) -> String {
+    c.compact(raw, &bash_ctx(cmd)).unwrap()
+}
+
+fn to_crlf(s: &str) -> String {
+    s.replace('\n', "\r\n")
+}
+
+struct FakeCompactor {
+    name: &'static str,
+    matches: bool,
+    output: String,
+    err: Option<String>,
+    called: Option<Arc<AtomicBool>>,
+}
+
+impl Compactor for FakeCompactor {
+    fn name(&self) -> &'static str {
+        self.name
+    }
+    fn matches(&self, _tool_name: &str, _tool_input: &ToolInput) -> bool {
+        self.matches
+    }
+    fn compact(&self, _raw: &str, _ctx: &Context) -> std::result::Result<String, String> {
+        if let Some(c) = &self.called {
+            c.store(true, Ordering::SeqCst);
+        }
+        if let Some(e) = &self.err {
+            return Err(e.clone());
+        }
+        Ok(self.output.clone())
+    }
+}
+
+#[test]
+fn registry_first_match_wins() {
+    let r = Registry::default_registry();
+    let res = r.compact(
+        "Bash",
+        &json!({"command": "git status"})
+            .as_object()
+            .unwrap()
+            .clone(),
+        "On branch main\n\nnothing to commit\n",
+    );
+    assert_eq!(res.compactor_name, "git_status");
+
+    let res = r.compact(
+        "Bash",
+        &json!({"command": "git diff"}).as_object().unwrap().clone(),
+        "diff --git a/f b/f\nindex aaa..bbb 100644\n--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n",
+    );
+    assert_eq!(res.compactor_name, "git_diff");
+
+    let res = r.compact(
+        "Bash",
+        &json!({"command": "ls -la"}).as_object().unwrap().clone(),
+        "total 8\n",
+    );
+    assert_eq!(res.compactor_name, "ls");
+
+    let res = r.compact(
+        "Bash",
+        &json!({"command": "grep -rn foo ."})
+            .as_object()
+            .unwrap()
+            .clone(),
+        "src/a.rs:10:foo bar\n",
+    );
+    assert_eq!(res.compactor_name, "grep");
+
+    let res = r.compact(
+        "Grep",
+        &json!({"pattern": "foo"}).as_object().unwrap().clone(),
+        "src/a.rs:10:foo bar\n",
+    );
+    assert_eq!(res.compactor_name, "passthrough");
+
+    for (cmd, want) in [
+        ("git show HEAD", "git_show"),
+        ("git log --oneline", "git_log"),
+        ("git branch -a", "git_branch"),
+        ("git reflog", "git_reflog"),
+        ("git stash list", "git_stash"),
+    ] {
+        let res = r.compact(
+            "Bash",
+            &json!({"command": cmd}).as_object().unwrap().clone(),
+            "",
+        );
+        assert_eq!(res.compactor_name, want, "cmd {}", cmd);
+    }
+
+    let res = r.compact(
+        "Bash",
+        &json!({"command": "find . -name '*.go'"})
+            .as_object()
+            .unwrap()
+            .clone(),
+        "./src/main.go\n./src/lib.go\n",
+    );
+    assert_eq!(res.compactor_name, "find");
+
+    let res = r.compact(
+        "Bash",
+        &json!({"command": "tree"}).as_object().unwrap().clone(),
+        ".\n\u{251c}\u{2500}\u{2500} file.txt\n\n1 directory, 1 file\n",
+    );
+    assert_eq!(res.compactor_name, "tree");
+
+    let res = r.compact(
+        "Read",
+        &json!({"file_path": "/tmp/foo.rs"})
+            .as_object()
+            .unwrap()
+            .clone(),
+        "fn main() {}\n",
+    );
+    assert_eq!(res.compactor_name, "passthrough");
+    assert!(!res.changed);
+}
+
+#[test]
+fn registry_passthrough_and_errors() {
+    let r = Registry::default_registry();
+    let res = r.compact("UnknownTool", &ToolInput::new(), "some output");
+    assert_eq!(res.compactor_name, "passthrough");
+    assert_eq!(res.output, "some output");
+
+    let r = Registry::new(vec![Box::new(FakeCompactor {
+        name: "boom",
+        matches: true,
+        output: "x".to_string(),
+        err: Some("synthetic failure".to_string()),
+        called: None,
+    })]);
+    let raw = "raw output\n";
+    let res = r.compact("Bash", &ToolInput::new(), raw);
+    assert_eq!(res.output, raw);
+    assert_eq!(res.compactor_name, "boom/error");
+    assert!(!res.changed);
+
+    let r = Registry::new(vec![Box::new(FakeCompactor {
+        name: "expander",
+        matches: true,
+        output: "this output is much longer than the input".to_string(),
+        err: None,
+        called: None,
+    })]);
+    let res = r.compact("Bash", &ToolInput::new(), "short\n");
+    assert_eq!(res.output, "short\n");
+    assert_eq!(res.compactor_name, "expander");
+    assert!(!res.changed);
+
+    let second_called = Arc::new(AtomicBool::new(false));
+    let r = Registry::new(vec![
+        Box::new(FakeCompactor {
+            name: "first",
+            matches: true,
+            output: "compacted by first\n".to_string(),
+            err: None,
+            called: None,
+        }),
+        Box::new(FakeCompactor {
+            name: "second",
+            matches: true,
+            output: "compacted by second\n".to_string(),
+            err: None,
+            called: Some(second_called.clone()),
+        }),
+    ]);
+    let res = r.compact(
+        "Bash",
+        &ToolInput::new(),
+        "long raw input that exceeds compacted length\n",
+    );
+    assert_eq!(res.compactor_name, "first");
+    assert!(!second_called.load(Ordering::SeqCst));
+}
+
+#[test]
+fn match_command_cases() {
+    let tests: Vec<(&str, &str, &str, bool)> = vec![
+        ("git status", "git", "status", true),
+        ("git diff --staged", "git", "diff", true),
+        ("git log", "git", "status", false),
+        ("ls -la", "ls", "", true),
+        ("ls -la /tmp", "ls", "", true),
+        ("FOO=bar git status", "git", "status", true),
+        ("GIT_PAGER=cat git diff", "git", "diff", true),
+        ("cd /tmp && git status", "git", "status", true),
+        ("cd foo && cd bar && ls -la", "ls", "", true),
+        ("git status | head", "git", "status", true),
+        ("git diff | wc -l", "git", "diff", true),
+        ("/usr/bin/git status", "git", "status", true),
+        ("echo hello; git status", "git", "status", true),
+        ("grep foo bar", "git", "status", false),
+        ("", "git", "status", false),
+        ("find . -name '*.go'", "find", "", true),
+        ("find /src -type f", "find", "", true),
+        ("tree -L 3", "tree", "", true),
+        ("rg -n pattern .", "rg", "", true),
+        ("grep -rn pattern .", "grep", "", true),
+        ("git -C /repo status", "git", "status", true),
+        ("git -C ../other log", "git", "log", true),
+        ("git -c user.name=X commit", "git", "commit", true),
+        ("git --git-dir /repo/.git status", "git", "status", true),
+        ("git --work-tree /repo status", "git", "status", true),
+        ("git --namespace foo log", "git", "log", true),
+        ("git -C /repo stash list", "git", "stash", true),
+        ("git --git-dir=/repo/.git status", "git", "status", true),
+        ("git -c user.email=x@y log", "git", "log", true),
+        ("GIT_PAGER=cat git -C /repo diff", "git", "diff", true),
+        ("git -C /repo status", "git", "log", false),
+    ];
+    for (cmd, prog, sub, want) in tests {
+        assert_eq!(
+            match_command(cmd, prog, sub),
+            want,
+            "MatchCommand({:?},{:?},{:?})",
+            cmd,
+            prog,
+            sub
+        );
+    }
+}
+
+#[test]
+fn match_command_pipeline_routing() {
+    let tests: Vec<(&str, &str, bool)> = vec![
+        ("find . -name '*.go' | xargs grep foo", "grep", true),
+        ("find . -name '*.go' | xargs grep foo", "find", false),
+        (
+            "find /p -type f -name '*.ts' -o -name '*.tsx' | xargs grep PATTERN",
+            "grep",
+            true,
+        ),
+        ("find . | xargs -I {} grep PATTERN {}", "grep", true),
+        ("find . | xargs -n 1 grep PATTERN", "grep", true),
+        ("find . | xargs --max-procs 4 grep PATTERN", "grep", true),
+        (
+            "find . | xargs --no-run-if-empty grep PATTERN",
+            "grep",
+            true,
+        ),
+        ("find . | sort | xargs grep foo", "grep", true),
+        ("find . | xargs grep foo | head -10", "grep", true),
+        ("grep -r foo . | head -10", "grep", true),
+        ("find . -name '*.go' | sort | head -n 80", "find", true),
+        ("find . | sed 's|^./||' | sort | head", "find", true),
+        ("git status | head", "git", true),
+        ("rg -n PATTERN file || true", "rg", true),
+        (
+            "find . -name '*.go' | xargs grep PATTERN || true",
+            "grep",
+            true,
+        ),
+        ("echo hi ; rg pattern .", "rg", true),
+        ("grep \"a|b\" file | head", "grep", true),
+    ];
+    for (cmd, prog, want) in tests {
+        assert_eq!(match_command(cmd, prog, ""), want, "cmd {:?}", cmd);
+    }
+}
+
+#[test]
+fn shell_split_cases() {
+    let cases = [
+        ("git status", 2),
+        ("git diff --staged", 3),
+        ("FOO=bar git status", 3),
+        ("echo \"hello world\"", 2),
+        ("echo 'hello world'", 2),
+        ("ls -la /path\\ with\\ spaces", 3),
+    ];
+    for (input, want) in cases {
+        assert_eq!(shell_split(input).len(), want, "input {:?}", input);
+    }
+}
+
+#[test]
+fn util_truncate_compact_path_human_size() {
+    assert_eq!(truncate_line("short line", 150, ""), "short line");
+    let s = "a".repeat(200);
+    let got = truncate_line(&s, 150, "");
+    assert!(got.chars().count() <= 153);
+    assert!(got.ends_with("..."));
+    let line = format!("{}MATCH{}", "x".repeat(100), "z".repeat(100));
+    let got = truncate_line(&line, 50, "MATCH");
+    assert!(got.contains("MATCH"));
+    let got = truncate_line(&s, 50, "NOTHERE");
+    assert!(got.chars().count() <= 53);
+
+    assert_eq!(compact_path("src/main.go", 60), "src/main.go");
+    let long = "/very/deeply/nested/directory/structure/with/long/path/file.go";
+    let got = compact_path(long, 30);
+    assert!(got.len() <= 60);
+    assert!(got.contains("..."));
+    assert!(got.ends_with("file.go"));
+    assert_eq!(compact_path("/a/b", 3), "/a/b");
+
+    assert_eq!(human_size(500), "500");
+    assert!(human_size(2048).ends_with('K'));
+    assert!(human_size(2 * 1024 * 1024).ends_with('M'));
+    assert!(human_size(3 * 1024 * 1024 * 1024).ends_with('G'));
+}
+
+#[test]
+fn compact_path_list_groups_by_dir() {
+    let input = vec![
+        "src/foo.go".to_string(),
+        "src/bar.go".to_string(),
+        "internal/baz.go".to_string(),
+    ];
+    let out = super::compact_grep::compact_path_list(&input);
+    assert!(out.contains("3 files"));
+    assert!(out.contains("src/"));
+    assert!(out.contains("internal/"));
+}
+
+#[test]
+fn ls_recursive_compact_and_plain() {
+    let input = ".:\ntotal 8\ndrwxr-xr-x 2 user group 4096 Apr 1 10:00 src\n-rw-r--r-- 1 user group  512 Apr 1 10:00 README.md\n\n./src:\ntotal 4\n-rw-r--r-- 1 user group 1024 Apr 1 10:00 main.go\n-rw-r--r-- 1 user group 2048 Apr 1 10:00 util.go\n";
+    let out = compact_with(&LsCompactor, input, "ls -laR");
+    assert!(!out.contains("drwxr-xr-x"));
+    assert!(out.contains("main.go"));
+
+    let input = "./src:\nmain.go\nutil.go\n\n./test:\nfoo_test.go\n";
+    let out = compact_with(&LsCompactor, input, "ls -R");
+    assert!(out.contains("src/"), "{}", out);
+    assert!(out.contains("  - main.go"), "{}", out);
+    assert!(out.contains("test/"), "{}", out);
+    assert!(out.contains("  - foo_test.go"), "{}", out);
+}
+
+#[test]
+fn grep_no_double_count_and_global_footer() {
+    let mut b = String::new();
+    for _ in 1..=60 {
+        b.push_str("src/big.go:1:match\n");
+    }
+    let out = compact_with(&GrepCompactor, &b, "grep match .");
+    assert_eq!(out.matches("+50 more").count(), 1, "{}", out);
+    assert!(!out.contains("hidden ("), "{}", out);
+    assert!(!out.contains("more matches in"), "{}", out);
+
+    let mut b = String::new();
+    for i in 0..60 {
+        for ln in 0..5 {
+            b.push_str(&format!("packages/excalidraw/src/components/Widget{:02}/handler.tsx:{}:  return processMatchedValue(input, options);\n", i, 10 + ln));
+        }
+    }
+    let out = compact_with(&GrepCompactor, &b, "grep -rn processMatched .");
+    assert!(out.contains("more matches in"), "{}", out);
+    assert!(out.contains("hidden (10):"), "{}", out);
+}
+
+#[test]
+fn tree_compact_cap_match() {
+    let input = ".\n\u{251c}\u{2500}\u{2500} src\n\u{2502}   \u{251c}\u{2500}\u{2500} main.rs\n\u{2502}   \u{2514}\u{2500}\u{2500} lib.rs\n\u{2514}\u{2500}\u{2500} tests\n    \u{2514}\u{2500}\u{2500} test.rs\n\n2 directories, 3 files\n";
+    let c = TreeCompactor;
+    let out = compact_with(&c, input, "tree");
+    assert!(!out.contains("directories"));
+    assert!(!out.contains("files"));
+    assert!(out.contains("main.rs"));
+    assert!(out.contains("\u{251c}\u{2500}\u{2500}"));
+
+    let mut b = String::from(".\n");
+    for i in 0..300 {
+        b.push_str(&format!("\u{251c}\u{2500}\u{2500} file{}.txt\n", i));
+    }
+    b.push_str("\n0 directories, 300 files\n");
+    let out = c.compact(&b, &Context::default()).unwrap();
+    assert!(out.contains("+") || out.contains("more"));
+
+    assert!(c.matches(
+        "Bash",
+        &json!({"command": "tree"}).as_object().unwrap().clone()
+    ));
+    assert!(c.matches(
+        "Bash",
+        &json!({"command": "tree -L 3"}).as_object().unwrap().clone()
+    ));
+    assert!(!c.matches(
+        "Bash",
+        &json!({"command": "ls -la"}).as_object().unwrap().clone()
+    ));
+}
+
+#[test]
+fn git_status_compact_and_match() {
+    let input = "On branch main\nYour branch is ahead of 'origin/main' by 2 commits.\n  (use \"git push\" to publish your local commits)\n\nChanges to be committed:\n  (use \"git restore --staged <file>...\" to unstage)\n\tnew file:   src/main.rs\n\tmodified:   src/lib.rs\n\tmodified:   Cargo.toml\n\nChanges not staged for commit:\n  (use \"git add <file>...\" to update what will be committed)\n\tmodified:   README.md\n\nUntracked files:\n  (use \"git add <file>...\" to include in what will be committed)\n\ttmp/debug.log\n\ttmp/test.txt\n\n";
+    let c = GitStatusCompactor;
+    let out = c.compact(input, &Context::default()).unwrap();
+    assert!(out.contains("On branch main"));
+    for h in [
+        "Changes to be committed:",
+        "Changes not staged for commit:",
+        "Untracked files:",
+    ] {
+        assert!(out.contains(h));
+    }
+    for e in [
+        "new file:   src/main.rs",
+        "modified:   src/lib.rs",
+        "modified:   Cargo.toml",
+        "modified:   README.md",
+    ] {
+        assert!(out.contains(e));
+    }
+    assert!(out.contains("untracked:  tmp/debug.log"));
+    assert!(!out.contains("use \"git"));
+    assert!(!out.contains("Your branch is ahead"));
+
+    let clean = "On branch main\nYour branch is up to date with 'origin/main'.\n\nnothing to commit, working tree clean\n";
+    let out = c.compact(clean, &Context::default()).unwrap();
+    assert!(out.contains("On branch main"));
+    assert!(out.contains("nothing to commit, working tree clean"));
+    assert!(!out.contains("Your branch is up to date"));
+
+    let ansi = "\x1b[1mOn branch main\x1b[0m\n\nnothing to commit, working tree clean\n";
+    let out = c.compact(ansi, &Context::default()).unwrap();
+    assert!(!out.contains("\x1b"));
+
+    for cmd in [
+        "git status --porcelain",
+        "git status --porcelain=v1",
+        "git status --porcelain=v2",
+        "git status -s",
+        "git status --short",
+        "cd /tmp && git status --porcelain",
+        "GIT_PAGER=cat git status -s",
+    ] {
+        assert!(
+            !c.matches(
+                "Bash",
+                &json!({"command": cmd}).as_object().unwrap().clone()
+            ),
+            "cmd {}",
+            cmd
+        );
+    }
+
+    let mut b = String::from("On branch main\n\nUntracked files:\n");
+    for _ in 0..25 {
+        b.push_str("\tfilexxx.go\n");
+    }
+    let out = c.compact(&b, &Context::default()).unwrap();
+    assert!(out.contains("... +10 more"));
+
+    let unicode = "On branch main\n\nChanges to be committed:\n  (use \"git restore --staged <file>...\" to unstage)\n\tmodified:   src/\u{0444}\u{0430}\u{0439}\u{043b}.go\n\tnew file:   docs/\u{0e2a}\u{0e27}\u{0e31}\u{0e2a}\u{0e14}\u{0e35}.md\n\trenamed:    old.txt -> \u{65b0}\u{6587}\u{4ef6}.txt\n\nUntracked files:\n  (use \"git add <file>...\" to include in what will be committed)\n\t\u{1f680}-rocket.sh\n\t\u{0442}\u{0435}\u{0441}\u{0442}.log\n";
+    let out = c.compact(unicode, &Context::default()).unwrap();
+    for want in [
+        "\u{0444}\u{0430}\u{0439}\u{043b}.go",
+        "\u{0e2a}\u{0e27}\u{0e31}\u{0e2a}\u{0e14}\u{0e35}.md",
+        "\u{65b0}\u{6587}\u{4ef6}.txt",
+        "\u{1f680}-rocket.sh",
+        "\u{0442}\u{0435}\u{0441}\u{0442}.log",
+    ] {
+        assert!(out.contains(want), "missing {}", want);
+    }
+
+    let unmerged = "On branch main\nYou have unmerged paths.\n  (fix conflicts and run \"git commit\")\n\nUnmerged paths:\n  (use \"git add <file>...\" to mark resolution)\n\tboth modified:   src/a.go\n\tboth added:      src/b.go\n";
+    let out = c.compact(unmerged, &Context::default()).unwrap();
+    assert!(out.contains("Unmerged paths:"));
+    assert!(out.contains("both modified:   src/a.go"));
+    assert!(out.contains("both added:      src/b.go"));
+
+    let detached =
+        "HEAD detached at abc1234\n\nChanges not staged for commit:\n\tmodified:   x.go\n";
+    let out = c.compact(detached, &Context::default()).unwrap();
+    assert!(out.contains("HEAD detached at abc1234"));
+
+    for (total, want) in [
+        (16usize, Some("... +1 more")),
+        (22, Some("... +7 more")),
+        (15, None),
+    ] {
+        let mut b = String::from("On branch main\n\nUntracked files:\n");
+        for i in 0..total {
+            b.push_str(&format!("\tf{:02}.go\n", i));
+        }
+        let out = c.compact(&b, &Context::default()).unwrap();
+        match want {
+            Some(w) => assert!(out.contains(w), "total {} got {}", total, out),
+            None => assert!(!out.contains("more"), "total {} got {}", total, out),
+        }
+    }
+
+    let match_cases = [
+        ("Bash", json!({"command": "git status"}), true),
+        ("Bash", json!({"command": "cd /tmp && git status"}), true),
+        ("Bash", json!({"command": "GIT_PAGER=cat git status"}), true),
+        ("Bash", json!({"command": "git status --porcelain"}), false),
+        ("Bash", json!({"command": "git status -s"}), false),
+        ("Bash", json!({"command": "git status --short"}), false),
+        (
+            "Bash",
+            json!({"command": "git status --porcelain=v2"}),
+            false,
+        ),
+        ("Bash", json!({"command": "git diff"}), false),
+        ("Read", json!({"file_path": "/tmp/foo"}), false),
+    ];
+    for (tool, input, want) in match_cases {
+        assert_eq!(c.matches(tool, input.as_object().unwrap()), want);
+    }
+}
+
+#[test]
+fn format_gap_cases() {
+    let c = GitStatusCompactor;
+    let input = "On branch main\nChanges to be committed:\n  (use \"git restore --staged <file>...\" to unstage)\n\trenamed:    old.go -> new.go\n\tmodified:   other.go\n";
+    let out = c.compact(input, &Context::default()).unwrap();
+    assert!(out.contains("renamed:    old.go -> new.go"));
+    assert!(!out.contains("(use \"git restore"));
+
+    let input = "On branch main\nChanges not staged for commit:\n\ttypechange: link-was-file\n\tmodified:   other.go\n";
+    let out = c.compact(input, &Context::default()).unwrap();
+    assert!(out.contains("typechange: link-was-file"));
+
+    let input = "On branch main\nChanges not staged for commit:\n\tmodified:   vendor/lib (modified content)\n\tmodified:   vendor/other (untracked content)\n";
+    let out = c.compact(input, &Context::default()).unwrap();
+    assert!(out.contains("modified:   vendor/lib"));
+    assert!(out.contains("modified:   vendor/other"));
+
+    let input = "HEAD detached at abc1234\nnothing to commit, working tree clean\n";
+    let out = c.compact(input, &Context::default()).unwrap();
+    assert!(out.contains("HEAD detached at abc1234"));
+
+    let d = GitDiffCompactor;
+    let input = "diff --combined file.txt\nindex 111,222..333\n--- a/file.txt\n+++ b/file.txt\n@@@ -1,2 -1,2 +1,3 @@@\n  common line\n- left only\n -right only\n++resolved\n";
+    let out = d.compact(input, &Context::default()).unwrap();
+    for want in [
+        "@@@ -1,2 -1,2 +1,3 @@@",
+        "++resolved",
+        "- left only",
+        " -right only",
+    ] {
+        assert!(out.contains(want), "missing {} in {}", want, out);
+    }
+
+    let input = "diff --git a/img.png b/img.png\nindex 111..222\nBinary files a/img.png and b/img.png differ\n";
+    let out = d.compact(input, &Context::default()).unwrap();
+    assert!(out.contains("Binary files a/img.png and b/img.png differ"));
+
+    let input = "diff --git a/run.sh b/run.sh\nold mode 100644\nnew mode 100755\nindex 111..222\n--- a/run.sh\n+++ b/run.sh\n@@ -1 +1 @@\n-echo a\n+echo b\n";
+    let out = d.compact(input, &Context::default()).unwrap();
+    assert!(out.contains("old mode 100644") && out.contains("new mode 100755"));
+
+    let lg = GitLogCompactor;
+    let input = "abc1234 (HEAD -> main, origin/main, tag: v1.0) feat: ship\ndef5678 fix: bug\n";
+    let out = lg
+        .compact(input, &bash_ctx("git log --oneline --decorate"))
+        .unwrap();
+    assert!(out.contains("(HEAD -> main, origin/main, tag: v1.0)"));
+
+    let input = "* abc1234 feat: main\n|\\\n| * def5678 feat: branch\n|/\n* 1111111 earlier\n";
+    let out = lg
+        .compact(input, &bash_ctx("git log --oneline --graph"))
+        .unwrap();
+    for want in ["abc1234", "def5678", "1111111"] {
+        assert!(out.contains(want), "missing {} in {}", want, out);
+    }
+
+    let sh = GitShowCompactor;
+    let input = "tag v1.0\nTagger: Test <t@e>\nDate:   Mon Jan 1 00:00:00 2024 +0000\n\nRelease 1.0\n\ncommit abc1234567\nAuthor: Test <t@e>\nDate:   Mon Jan 1 00:00:00 2024 +0000\n\n    subject\n";
+    let out = sh.compact(input, &Context::default()).unwrap();
+    for want in [
+        "tag v1.0",
+        "Tagger: Test",
+        "Release 1.0",
+        "commit abc1234567",
+        "subject",
+    ] {
+        assert!(out.contains(want), "missing {} in {}", want, out);
+    }
+
+    let br = GitBranchCompactor;
+    let input = "  feature/a            abc1234 subject a\n+ feature/b            def5678 subject b\n* main                 111aaaa latest\n";
+    let out = br.compact(input, &Context::default()).unwrap();
+    assert!(out.contains("+ feature/b"));
+    assert!(out.contains("* main"));
+    let input = "* (HEAD detached at abc1234) abc1234 subject\n  main                       def5678 latest\n";
+    let out = br.compact(input, &Context::default()).unwrap();
+    assert!(out.contains("(HEAD detached at abc1234)"));
+
+    let rl = GitReflogCompactor;
+    let input = "abc1234 refs/heads/main@{0}: commit: feat: ship\ndef5678 refs/heads/main@{1}: commit: earlier\n";
+    let out = rl
+        .compact(input, &bash_ctx("git reflog show main"))
+        .unwrap();
+    for want in ["refs/heads/main@{0}", "refs/heads/main@{1}"] {
+        assert!(out.contains(want));
+    }
+
+    let st = GitStashCompactor;
+    let input = "stash@{0}: WIP on main: fix: inner: thing\nstash@{1}: On feature/x: refactor: extract helper\n";
+    let out = st.compact(input, &Context::default()).unwrap();
+    for want in ["fix: inner: thing", "refactor: extract helper"] {
+        assert!(out.contains(want));
+    }
+}
+
+#[test]
+fn crlf_handling() {
+    let input = to_crlf("On branch main\n\nChanges to be committed:\n\tmodified:   src/main.go\n\tnew file:   src/util.go\n");
+    let out = GitStatusCompactor
+        .compact(&input, &Context::default())
+        .unwrap();
+    for want in [
+        "On branch main",
+        "src/main.go",
+        "src/util.go",
+        "Changes to be committed:",
+    ] {
+        assert!(out.contains(want), "missing {}", want);
+    }
+
+    let input = to_crlf(
+        "diff --git a/x b/x\nindex 111..222 100644\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n+new\n",
+    );
+    let out = GitDiffCompactor
+        .compact(&input, &Context::default())
+        .unwrap();
+    assert!(!out.contains("diff --git"));
+    assert!(!out.contains("index 111"));
+    for want in ["--- a/x", "+++ b/x", "@@ -1 +1 @@", "-old", "+new"] {
+        assert!(out.contains(want));
+    }
+
+    let mut sb = String::new();
+    for i in 0..25 {
+        sb.push_str(&format!("abc{:05} feat: change {}\n", i, i));
+    }
+    let input = to_crlf(&sb);
+    let out = GitLogCompactor
+        .compact(&input, &bash_ctx("git log --oneline"))
+        .unwrap();
+    assert!(out.contains("... +5 more commits"), "got {}", out);
+
+    let input = to_crlf("commit abc1234\nAuthor: X <x@e>\nDate:   Mon Jan 1 00:00:00 2024 +0000\n\n    subject\n\ndiff --git a/x b/x\nindex 1..2 100644\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n");
+    let out = GitShowCompactor
+        .compact(&input, &Context::default())
+        .unwrap();
+    assert!(out.contains("commit abc1234") && out.contains("subject"));
+    assert!(!out.contains("diff --git"));
+
+    let input = to_crlf("* main                abc1234 [origin/main] latest\n  feature/x           def5678 wip\n  remotes/origin/HEAD -> origin/main\n  remotes/origin/main abc1234 latest\n");
+    let out = GitBranchCompactor
+        .compact(&input, &Context::default())
+        .unwrap();
+    assert!(!out.contains("/HEAD -> "));
+    assert!(out.contains("* main"));
+
+    let mut sb = String::new();
+    for i in 0..25 {
+        sb.push_str(&format!("abc{:05} HEAD@{{{}}}: commit: msg {}\n", i, i, i));
+    }
+    let input = to_crlf(&sb);
+    let out = GitReflogCompactor
+        .compact(&input, &bash_ctx("git reflog"))
+        .unwrap();
+    assert!(out.contains("... +5 more reflog entries"), "got {}", out);
+
+    let mut sb = String::new();
+    for i in 0..25 {
+        sb.push_str(&format!(
+            "stash@{{{}}}: WIP on main: abc{:05} subject {}\n",
+            i, i, i
+        ));
+    }
+    let input = to_crlf(&sb);
+    let out = GitStashCompactor
+        .compact(&input, &Context::default())
+        .unwrap();
+    assert!(out.contains("... +5 more stashes"), "got {}", out);
+}
+#[test]
+fn git_diff_tests() {
+    let c = GitDiffCompactor;
+    let input = "diff --git a/src/main.rs b/src/main.rs\nindex abc1234..def5678 100644\n--- a/src/main.rs\n+++ b/src/main.rs\n@@ -10,6 +10,7 @@ fn main() {\n     let config = Config::load()?;\n+    let logger = Logger::new();\n     let app = App::new(config);\n     app.run()?;\ndiff --git a/Cargo.toml b/Cargo.toml\nindex 1111111..2222222 100644\n--- a/Cargo.toml\n+++ b/Cargo.toml\n@@ -8,3 +8,4 @@ edition = \"2021\"\n [dependencies]\n anyhow = \"1.0\"\n+log = \"0.4\"\n";
+    let out = c.compact(input, &Context::default()).unwrap();
+    assert!(!out.contains("diff --git"));
+    assert!(!out.contains("index abc1234"));
+    assert!(out.contains("--- a/src/main.rs"));
+    assert!(out.contains("+++ b/src/main.rs"));
+    assert!(out.contains("@@"));
+    assert!(out.contains("+    let logger = Logger::new();"));
+    assert!(out.contains("+log = \"0.4\""));
+
+    let input = "diff --git a/script.sh b/script.sh\nold mode 100644\nnew mode 100755\n";
+    let out = c.compact(input, &Context::default()).unwrap();
+    assert!(out.contains("old mode 100644") && out.contains("new mode 100755"));
+
+    let input = "diff --git a/file.txt b/file.txt\nold mode 100644\nnew mode 100644\n--- a/file.txt\n+++ b/file.txt\n@@ -1 +1 @@\n-old\n+new\n";
+    let out = c.compact(input, &Context::default()).unwrap();
+    assert!(!out.contains("mode 100644"));
+    assert!(out.contains("-old") && out.contains("+new"));
+
+    assert!(!c.matches(
+        "Bash",
+        &json!({"command": "git diff --stat"})
+            .as_object()
+            .unwrap()
+            .clone()
+    ));
+    assert!(!c.matches(
+        "Bash",
+        &json!({"command": "git diff --name-only"})
+            .as_object()
+            .unwrap()
+            .clone()
+    ));
+
+    let input = "diff --git a/logo.png b/logo.png\nindex abc1234..def5678 100644\nBinary files a/logo.png and b/logo.png differ\n";
+    let out = c.compact(input, &Context::default()).unwrap();
+    assert!(out.contains("Binary files a/logo.png and b/logo.png differ"));
+
+    let input = "diff --git a/new.txt b/new.txt\nnew file mode 100644\nindex 0000000..e69de29\n--- /dev/null\n+++ b/new.txt\n@@ -0,0 +1 @@\n+hello\n";
+    let out = c.compact(input, &Context::default()).unwrap();
+    assert!(out.contains("new file mode 100644"));
+    assert!(!out.contains("index 0000000"));
+
+    let input = "diff --git a/old.txt b/old.txt\ndeleted file mode 100644\nindex e69de29..0000000\n--- a/old.txt\n+++ /dev/null\n@@ -1 +0,0 @@\n-gone\n";
+    let out = c.compact(input, &Context::default()).unwrap();
+    assert!(out.contains("deleted file mode 100644"));
+
+    let input = "diff --git a/old/path.go b/new/path.go\nsimilarity index 98%\nrename from old/path.go\nrename to new/path.go\nindex abc1234..def5678 100644\n--- a/old/path.go\n+++ b/new/path.go\n@@ -1 +1 @@\n-old line\n+new line\n";
+    let out = c.compact(input, &Context::default()).unwrap();
+    assert!(!out.contains("similarity index"));
+    assert!(out.contains("rename from old/path.go") && out.contains("rename to new/path.go"));
+
+    let input = "diff --git a/x b/x\n\x1b[1mindex 111..222 100644\x1b[0m\n\x1b[31m--- a/x\x1b[0m\n\x1b[32m+++ b/x\x1b[0m\n@@ -1 +1 @@\n\x1b[31m-old\x1b[0m\n\x1b[32m+new\x1b[0m\n";
+    let out = c.compact(input, &Context::default()).unwrap();
+    assert!(!out.contains("\x1b["));
+    assert!(out.contains("-old") && out.contains("+new"));
+
+    assert_eq!(c.compact("", &Context::default()).unwrap(), "");
+
+    let input = "diff --git a/x b/x\nindex 111..222 100644\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-old\n\\ No newline at end of file\n+new\n";
+    let out = c.compact(input, &Context::default()).unwrap();
+    assert!(out.contains("\\ No newline at end of file"));
+
+    for cmd in ["git diff", "git diff --staged", "git diff HEAD~3"] {
+        assert!(c.matches(
+            "Bash",
+            &json!({"command": cmd}).as_object().unwrap().clone()
+        ));
+    }
+}
+
+#[test]
+fn git_log_tests() {
+    let c = GitLogCompactor;
+    let mut sb = String::new();
+    for i in 0..30 {
+        sb.push_str(&format!("abc{:05} feat: change {}\n", i, i));
+    }
+    let input = sb.clone();
+    let out = c.compact(&input, &bash_ctx("git log --oneline")).unwrap();
+    let lines: Vec<&str> = out.trim().split('\n').collect();
+    assert_eq!(*lines.last().unwrap(), "... +10 more commits");
+    assert_eq!(lines.len(), 21);
+
+    let mut sb = String::new();
+    for i in 0..50 {
+        sb.push_str(&format!("abc{:05} feat: change {}\n", i, i));
+    }
+    let input50 = sb;
+    for cmd in [
+        "git log --oneline -n 50",
+        "git log --oneline -50",
+        "git log --oneline --max-count=50",
+        "git log --oneline --max-count 50",
+        "git log --oneline -n 100",
+    ] {
+        let out = c.compact(&input50, &bash_ctx(cmd)).unwrap();
+        let lines: Vec<&str> = out.trim().split('\n').collect();
+        assert_eq!(lines.len(), 21, "cmd {}", cmd);
+        assert_eq!(*lines.last().unwrap(), "... +30 more commits");
+    }
+
+    for cmd in [
+        "git log --oneline --grep=auth -n 100",
+        "git log --oneline --author=alice",
+        "git log --oneline --since=2.weeks.ago",
+        "git log --oneline --until=2024-01-01",
+        "git log --oneline --after=2024-01-01",
+        "git log --oneline --before=2024-01-01",
+        "git log --oneline -S foo",
+        "git log --oneline -G regex",
+        "git log --oneline --all",
+        "git log --oneline --branches",
+    ] {
+        let out = c.compact(&input50, &bash_ctx(cmd)).unwrap();
+        assert_eq!(out, input50, "cmd {}", cmd);
+    }
+
+    let mut sb = String::new();
+    for i in 0..30 {
+        sb.push_str(&format!("abc{:05} feat: change {}\n", i, i));
+    }
+    let out = c.compact(&sb, &bash_ctx("git log --oneline -n 5")).unwrap();
+    assert_eq!(
+        out.trim().split('\n').last().unwrap(),
+        "... +10 more commits"
+    );
+
+    let short = "abc0001 feat: one\nabc0002 feat: two\n";
+    assert_eq!(
+        c.compact(short, &bash_ctx("git log --oneline -5"))
+            .unwrap()
+            .as_str(),
+        short
+    );
+
+    let mut sb = String::new();
+    for i in 0..25 {
+        sb.push_str(&format!("\x1b[33mabc{:05}\x1b[0m feat: change {}\n", i, i));
+    }
+    let out = c
+        .compact(&sb, &bash_ctx("git log --oneline --color=always"))
+        .unwrap();
+    assert!(!out.contains("\x1b["));
+    assert_eq!(
+        out.trim().split('\n').last().unwrap(),
+        "... +5 more commits"
+    );
+
+    let mut sb = String::new();
+    for i in 0..20 {
+        sb.push_str(&format!("abc{:05} feat: change {}\n", i, i));
+    }
+    assert_eq!(c.compact(&sb, &bash_ctx("git log --oneline")).unwrap(), sb);
+
+    let mut sb = String::new();
+    for i in 0..21 {
+        sb.push_str(&format!("abc{:05} feat: change {}\n", i, i));
+    }
+    let out = c.compact(&sb, &bash_ctx("git log --oneline")).unwrap();
+    assert_eq!(
+        out.trim().split('\n').last().unwrap(),
+        "... +1 more commits"
+    );
+
+    assert_eq!(c.compact("", &bash_ctx("git log --oneline")).unwrap(), "");
+
+    let subjects = [
+        "feat: \u{043f}\u{0440}\u{0438}\u{0432}\u{0435}\u{0442} \u{043c}\u{0438}\u{0440}",
+        "fix: \u{4fee}\u{590d}\u{95ee}\u{9898}",
+        "docs: \u{0e2a}\u{0e27}\u{0e31}\u{0e2a}\u{0e14}\u{0e35}",
+        "chore: \u{1f680} ship it",
+    ];
+    let mut sb = String::new();
+    for i in 0..25 {
+        sb.push_str(&format!("abc{:05} {}\n", i, subjects[i % 4]));
+    }
+    let out = c.compact(&sb, &bash_ctx("git log --oneline")).unwrap();
+    let lines: Vec<&str> = out.trim().split('\n').collect();
+    assert_eq!(lines.len(), 21);
+    assert_eq!(*lines.last().unwrap(), "... +5 more commits");
+    for want in [
+        "\u{043f}\u{0440}\u{0438}\u{0432}\u{0435}\u{0442}",
+        "\u{4fee}\u{590d}",
+        "\u{0e2a}\u{0e27}\u{0e31}\u{0e2a}\u{0e14}\u{0e35}",
+        "\u{1f680}",
+    ] {
+        assert!(out.contains(want));
+    }
+
+    let cases = [
+        ("git log --oneline", true),
+        ("git log --oneline -10", true),
+        ("git log --oneline --graph", true),
+        ("git log --oneline | grep feat", true),
+        ("git log --oneline --stat", false),
+        ("git log --oneline -p", false),
+        ("git log --oneline --patch", false),
+        ("git log --oneline --name-only", false),
+    ];
+    for (cmd, want) in cases {
+        assert_eq!(
+            c.matches(
+                "Bash",
+                &json!({"command": cmd}).as_object().unwrap().clone()
+            ),
+            want,
+            "cmd {}",
+            cmd
+        );
+    }
+}
+
+#[test]
+fn git_branch_reflog_stash_show_tests() {
+    let c = GitBranchCompactor;
+    let input = "  feature/x\n* main\n  old-branch\n";
+    assert_eq!(c.compact(input, &Context::default()).unwrap(), input);
+
+    let input = "* main                    abc1234 subject line\n  feature/x               def5678 other subject\n  remotes/origin/HEAD     -> origin/main\n  remotes/origin/main     abc1234 subject line\n";
+    let out = c.compact(input, &Context::default()).unwrap();
+    assert!(!out.contains("/HEAD -> "));
+    for want in ["* main", "feature/x", "remotes/origin/main"] {
+        assert!(out.contains(want));
+    }
+
+    let mut b = String::new();
+    for i in 0..25 {
+        b.push_str(&format!("  branch/{:03}  abc{:05} subject {}\n", i, i, i));
+    }
+    let out = c.compact(&b, &Context::default()).unwrap();
+    let lines: Vec<&str> = out.trim().split('\n').collect();
+    assert_eq!(*lines.last().unwrap(), "... +5 more branches");
+    assert_eq!(lines.len(), 21);
+
+    let input = "\x1b[32m* main\x1b[0m                  \x1b[31mabc1234\x1b[0m subject\n  feature/x              def5678 other\n";
+    let out = c.compact(input, &Context::default()).unwrap();
+    assert!(!out.contains("\x1b["));
+    assert!(out.contains("* main"));
+
+    let input = "* main                  abc1234 [origin/main: ahead 2, behind 1] subject\n  feature/x             def5678 [origin/feature/x: gone] other\n";
+    let out = c.compact(input, &Context::default()).unwrap();
+    assert!(out.contains("[origin/main: ahead 2, behind 1]"));
+    assert!(out.contains("[origin/feature/x: gone]"));
+
+    let match_cases = [
+        ("git branch", true),
+        ("git branch -v", true),
+        ("git branch -vv", true),
+        ("git branch -a", true),
+        ("git branch -r", true),
+        ("git branch --list 'feat/*'", true),
+        ("git branch -d old-branch", false),
+        ("git branch -D old-branch", false),
+        ("git branch -m new-name", false),
+        ("git branch -M old new", false),
+        ("git branch --delete old", false),
+        ("git branch --set-upstream-to=origin/main", false),
+        ("git branch --format='%(refname)'", false),
+        ("git status", false),
+    ];
+    for (cmd, want) in match_cases {
+        assert_eq!(
+            c.matches(
+                "Bash",
+                &json!({"command": cmd}).as_object().unwrap().clone()
+            ),
+            want,
+            "cmd {}",
+            cmd
+        );
+    }
+
+    let rl = GitReflogCompactor;
+    let input = "abc1234 HEAD@{0}: commit: initial\ndef5678 HEAD@{1}: checkout: moving to main\n";
+    assert_eq!(rl.compact(input, &bash_ctx("git reflog")).unwrap(), input);
+
+    let mut sb = String::new();
+    for i in 0..30 {
+        sb.push_str(&format!("abc{:05} HEAD@{{{}}}: commit: msg {}\n", i, i, i));
+    }
+    let out = rl.compact(&sb, &bash_ctx("git reflog")).unwrap();
+    let lines: Vec<&str> = out.trim().split('\n').collect();
+    assert_eq!(*lines.last().unwrap(), "... +10 more reflog entries");
+    assert_eq!(lines.len(), 21);
+
+    let mut sb = String::new();
+    for i in 0..50 {
+        sb.push_str(&format!("abc{:05} HEAD@{{{}}}: commit: msg {}\n", i, i, i));
+    }
+    for cmd in [
+        "git reflog -n 50",
+        "git reflog -50",
+        "git reflog --max-count=50",
+        "git reflog --max-count 50",
+        "git reflog show -n50",
+    ] {
+        assert_eq!(rl.compact(&sb, &bash_ctx(cmd)).unwrap(), sb, "cmd {}", cmd);
+    }
+
+    let mut sb = String::new();
+    for i in 0..30 {
+        sb.push_str(&format!("abc{:05} HEAD@{{{}}}: commit: msg {}\n", i, i, i));
+    }
+    let out = rl.compact(&sb, &bash_ctx("git reflog -n 5")).unwrap();
+    assert_eq!(
+        out.trim().split('\n').last().unwrap(),
+        "... +10 more reflog entries"
+    );
+
+    let mut sb = String::new();
+    for i in 0..25 {
+        sb.push_str(&format!(
+            "\x1b[33mabc{:05}\x1b[0m HEAD@{{{}}}: commit: msg {}\n",
+            i, i, i
+        ));
+    }
+    let out = rl
+        .compact(&sb, &bash_ctx("git reflog --color=always"))
+        .unwrap();
+    assert!(!out.contains("\x1b["));
+    assert_eq!(
+        out.trim().split('\n').last().unwrap(),
+        "... +5 more reflog entries"
+    );
+
+    let rl_cases = [
+        ("git reflog", true),
+        ("git reflog show", true),
+        ("git reflog -n 5", true),
+        ("git reflog show HEAD", true),
+        ("git reflog expire --expire=now --all", false),
+        ("git reflog delete HEAD@{0}", false),
+        ("git reflog exists HEAD", false),
+        ("git log --oneline", false),
+        ("git status", false),
+    ];
+    for (cmd, want) in rl_cases {
+        assert_eq!(
+            rl.matches(
+                "Bash",
+                &json!({"command": cmd}).as_object().unwrap().clone()
+            ),
+            want,
+            "cmd {}",
+            cmd
+        );
+    }
+
+    let st = GitStashCompactor;
+    let input = "stash@{0}: WIP on main: abc1234 last commit\nstash@{1}: On feature/x: work in progress\nstash@{2}: WIP on main: def5678 earlier work\n";
+    assert_eq!(st.compact(input, &Context::default()).unwrap(), input);
+
+    let mut sb = String::new();
+    for i in 0..27 {
+        sb.push_str(&format!(
+            "stash@{{{}}}: WIP on main: abc{:05} subject {}\n",
+            i, i, i
+        ));
+    }
+    let out = st.compact(&sb, &Context::default()).unwrap();
+    let lines: Vec<&str> = out.trim().split('\n').collect();
+    assert_eq!(*lines.last().unwrap(), "... +7 more stashes");
+    assert_eq!(lines.len(), 21);
+
+    let mut sb = String::new();
+    for i in 0..25 {
+        sb.push_str(&format!(
+            "\x1b[33mstash@{{{}}}\x1b[0m: WIP on main: abc{:05} subject {}\n",
+            i, i, i
+        ));
+    }
+    let out = st.compact(&sb, &Context::default()).unwrap();
+    assert!(!out.contains("\x1b["));
+    assert_eq!(
+        out.trim().split('\n').last().unwrap(),
+        "... +5 more stashes"
+    );
+
+    let st_cases = [
+        ("git stash list", true),
+        ("git stash list --oneline", true),
+        ("cd /repo && git stash list", true),
+        ("git -C /repo stash list", true),
+        ("git stash", false),
+        ("git stash show", false),
+        ("git stash show -p", false),
+        ("git stash pop", false),
+        ("git stash apply stash@{0}", false),
+        ("git stash drop", false),
+        ("git stash clear", false),
+        ("git stash push -m 'wip'", false),
+        ("git stash save 'wip'", false),
+        ("git log --oneline", false),
+    ];
+    for (cmd, want) in st_cases {
+        assert_eq!(
+            st.matches(
+                "Bash",
+                &json!({"command": cmd}).as_object().unwrap().clone()
+            ),
+            want,
+            "cmd {}",
+            cmd
+        );
+    }
+
+    let sh = GitShowCompactor;
+    let input = "commit abc1234def5678\nAuthor: Test <t@e>\nDate:   Mon Jan 1 00:00:00 2024 +0000\n\n    feat: add greeting\n\n    Longer body explaining the change.\n\ndiff --git a/src/main.go b/src/main.go\nindex 1111111..2222222 100644\n--- a/src/main.go\n+++ b/src/main.go\n@@ -1 +1,2 @@\n package main\n+// hi\n";
+    let out = sh.compact(input, &Context::default()).unwrap();
+    for want in [
+        "commit abc1234def5678",
+        "Author: Test <t@e>",
+        "Date:   Mon Jan 1 00:00:00 2024 +0000",
+        "feat: add greeting",
+        "Longer body explaining the change.",
+        "--- a/src/main.go",
+        "+++ b/src/main.go",
+        "@@ -1 +1,2 @@",
+        "+// hi",
+    ] {
+        assert!(out.contains(want), "missing {}", want);
+    }
+    assert!(!out.contains("diff --git"));
+    assert!(!out.contains("index 1111111"));
+
+    let input = "commit abc1234\nMerge: aaaa bbbb\nAuthor: Test <t@e>\nDate:   Mon Jan 1 00:00:00 2024 +0000\n\n    Merge branch 'feature'\n";
+    let out = sh.compact(input, &Context::default()).unwrap();
+    assert!(out.contains("Merge: aaaa bbbb"));
+    assert_eq!(out, input);
+
+    let blob = "hello world\nsecond line\n";
+    assert_eq!(sh.compact(blob, &Context::default()).unwrap(), blob);
+
+    let input = "\x1b[33mcommit abc1234\x1b[0m\nAuthor: X <x@e>\n\n    subject\n\ndiff --git a/x b/x\n\x1b[1mindex 1..2 100644\x1b[0m\n--- a/x\n+++ b/x\n@@ -1 +1 @@\n-a\n+b\n";
+    let out = sh.compact(input, &Context::default()).unwrap();
+    assert!(!out.contains("\x1b["));
+
+    let sh_cases = [
+        ("git show", true),
+        ("git show HEAD", true),
+        ("git show abc1234", true),
+        ("git show v1.0", true),
+        ("git show HEAD --stat", false),
+        ("git show --name-only HEAD", false),
+        ("git show --name-status HEAD", false),
+        ("git diff", false),
+        ("git log --oneline", false),
+    ];
+    for (cmd, want) in sh_cases {
+        assert_eq!(
+            sh.matches(
+                "Bash",
+                &json!({"command": cmd}).as_object().unwrap().clone()
+            ),
+            want,
+            "cmd {}",
+            cmd
+        );
+    }
+}
+fn ls_long_large_fixture() -> String {
+    let mut b = String::new();
+    b.push_str("total 48\n");
+    b.push_str("drwxr-xr-x  12 user  staff    384 Apr 15 10:30 .\n");
+    b.push_str("drwxr-xr-x   5 user  staff    160 Apr 14 09:00 ..\n");
+    b.push_str("drwxr-xr-x   3 user  staff     96 Apr 15 10:30 .git\n");
+    b.push_str("drwxr-xr-x   4 user  staff    128 Apr 15 10:30 src\n");
+    b.push_str("drwxr-xr-x   2 user  staff     64 Apr 15 10:30 tests\n");
+    b.push_str("-rw-r--r--   1 user  staff   1680 Apr 15 10:30 Cargo.toml\n");
+    b.push_str("-rw-r--r--   1 user  staff  49312 Apr 15 10:30 Cargo.lock\n");
+    b.push_str("-rw-r--r--   1 user  staff   3584 Apr 15 10:30 README.md\n");
+    b.push_str("lrwxr-xr-x   1 user  staff     12 Apr 15 10:30 link.txt -> target.txt\n");
+    for i in 0..20 {
+        b.push_str(&format!(
+            "-rw-r--r--   1 user  staff   {:4} Apr 15 10:30 extra{:02}.txt\n",
+            100 * (i + 1),
+            i
+        ));
+    }
+    b
+}
+
+#[test]
+fn ls_long_tests() {
+    let input = ls_long_large_fixture();
+    let c = LsCompactor;
+    let out = compact_with(&c, &input, "ls -la");
+    assert!(!out.contains(".git/"));
+    assert!(out.contains("src/"));
+    assert!(out.contains("Cargo.toml"));
+    assert!(out.contains("Cargo.toml  1680"), "{}", out);
+    assert!(out.contains("Cargo.lock  49312"), "{}", out);
+    assert!(out.contains("link.txt \u{2192} target.txt"), "{}", out);
+    assert!(!out.contains("\n./") && !out.starts_with("./"));
+    assert!(!out.contains("total "));
+    assert!(!out.contains("drwxr") && !out.contains("-rw-r"));
+    assert!(!out.contains(" user ") && !out.contains(" staff "));
+
+    let input = "total 48\ndrwxr-xr-x  12 user  staff    384 Apr 15 10:30 .\ndrwxr-xr-x   5 user  staff    160 Apr 14 09:00 ..\ndrwxr-xr-x   3 user  staff     96 Apr 15 10:30 .git\ndrwxr-xr-x   4 user  staff    128 Apr 15 10:30 src\n-rw-r--r--   1 user  staff   1680 Apr 15 10:30 Cargo.toml\n-rw-r--r--   1 user  staff   3584 Apr 15 10:30 README.md\n";
+    let out = compact_with(&c, input, "ls -la");
+    assert!(out.contains("drwxr-xr-x"));
+    assert!(!out.contains("total 48"));
+    assert!(!out.contains(".git"));
+    assert!(out.contains("Cargo.toml") && out.contains("README.md") && out.contains("src"));
+}
+
+#[test]
+fn ls_match_noise_short_recursive() {
+    let c = LsCompactor;
+    let match_cases = [
+        ("ls -la", true),
+        ("ls -l", true),
+        ("ls -lah /tmp", true),
+        ("ls -R", true),
+        ("ls", true),
+        ("ls /tmp", true),
+        ("ls -1", true),
+        ("ls -1 packages", true),
+        ("ls -F src", true),
+        ("ls -d packages", false),
+        ("ls --directory packages", false),
+        ("ls -la | wc", true),
+    ];
+    for (cmd, want) in match_cases {
+        assert_eq!(
+            c.matches(
+                "Bash",
+                &json!({"command": cmd}).as_object().unwrap().clone()
+            ),
+            want,
+            "cmd {}",
+            cmd
+        );
+    }
+
+    let mut b = String::new();
+    b.push_str("total 0\n");
+    b.push_str("drwxr-xr-x  2 user staff   64 Apr 15 10:30 src\n");
+    b.push_str("drwxr-xr-x  2 user staff   64 Apr 15 10:30 node_modules\n");
+    b.push_str("drwxr-xr-x  2 user staff   64 Apr 15 10:30 .git\n");
+    b.push_str("drwxr-xr-x  2 user staff   64 Apr 15 10:30 dist\n");
+    b.push_str("drwxr-xr-x  2 user staff   64 Apr 15 10:30 .next\n");
+    b.push_str("-rw-r--r--  1 user staff 1000 Apr 15 10:30 package.json\n");
+    b.push_str("-rw-r--r--  1 user staff    0 Apr 15 10:30 .DS_Store\n");
+    for i in 0..20 {
+        b.push_str(&format!(
+            "-rw-r--r--  1 user staff {:4} Apr 15 10:30 real{:02}.txt\n",
+            100 * (i + 1),
+            i
+        ));
+    }
+    let out = compact_with(&c, &b, "ls -la");
+    for noise in ["node_modules", ".git", "dist", ".next", ".DS_Store"] {
+        assert!(!out.contains(noise), "should filter {}: {}", noise, out);
+    }
+    assert!(out.contains("src/"));
+    assert!(out.contains("package.json"));
+    assert!(out.contains("21 files, 1 dirs"), "{}", out);
+
+    let input = ".:\ntotal 0\ndrwxr-xr-x  2 user staff  64 Apr 15 10:30 src\ndrwxr-xr-x  2 user staff  64 Apr 15 10:30 node_modules\n\n./src:\ntotal 0\n-rw-r--r--  1 user staff 100 Apr 15 10:30 main.go\n\n./node_modules:\ntotal 0\n-rw-r--r--  1 user staff 999 Apr 15 10:30 huge_lib.js\n";
+    let out = compact_with(&c, input, "ls -lR");
+    assert!(!out.contains("huge_lib.js"));
+    assert!(out.contains("main.go"));
+
+    let input = "CLAUDE.md\nREADME.md\nnode_modules\n.git\nsrc\ndist\npackage.json\n.DS_Store\n";
+    let out = compact_with(&c, input, "ls");
+    let listing = out.split("\nhidden (").next().unwrap_or(&out);
+    for noise in ["node_modules", ".git", "dist", ".DS_Store"] {
+        assert!(
+            !listing.contains(noise),
+            "listing should not contain {}: {}",
+            noise,
+            out
+        );
+    }
+    assert!(out.contains("CLAUDE.md") && out.contains("src"));
+    assert!(out.contains("hidden (4):"), "{}", out);
+
+    let input = "main.go\nrun.sh*\nsrc/\nmodule.so@\nfifo|\n";
+    let out = compact_with(&c, input, "ls -F");
+    assert!(!out.contains("run.sh*") && !out.contains("module.so@") && !out.contains("fifo|"));
+    assert!(out.contains("src/"));
+
+    let input = "main.go\nREADME.md\nsrc\n";
+    assert_eq!(compact_with(&c, input, "ls"), input);
+
+    let mut b = String::new();
+    for i in 0..105 {
+        b.push_str(&format!("file{:03}.txt\n", i));
+    }
+    let out = compact_with(&c, &b, "ls -1");
+    assert!(out.contains("...+25 more entries"), "{}", out);
+
+    let input = "main.go   README.md   src   tests   docs\nfoo.go    bar.go      baz.go\n";
+    assert_eq!(compact_with(&c, input, "ls"), input);
+}
+
+#[test]
+fn grep_tests() {
+    let c = GrepCompactor;
+    let input = "packages/excalidraw/src/core/config.rs:12:pub struct Config {\npackages/excalidraw/src/core/config.rs:45:impl Config { /* primary impl block */\npackages/excalidraw/src/core/config.rs:89:fn load_config() -> Config { /* read from disk */\npackages/excalidraw/src/core/config.rs:112:pub fn config_path() -> PathBuf { default() }\npackages/excalidraw/src/core/config.rs:134:fn default_config() -> Config { Config::new() }\npackages/excalidraw/src/main.rs:8:use crate::core::config::Config;\npackages/excalidraw/src/main.rs:23:let config = Config::load()?;\n";
+    let out = compact_with(&c, input, "grep -rn Config .");
+    assert!(out.contains("7 matches in 2 files"), "{}", out);
+    assert!(
+        out.contains("packages/excalidraw/src/core/config.rs (5 matches):"),
+        "{}",
+        out
+    );
+    assert!(
+        out.contains("packages/excalidraw/src/main.rs (2 matches):"),
+        "{}",
+        out
+    );
+    assert!(out.contains("12:"));
+    assert!(!out.contains("[file]"));
+
+    let input = "\x1b[35msrc/main.rs\x1b[0m:\x1b[32m10\x1b[0m:fn main() {\n";
+    let out = compact_with(&c, input, "rg main .");
+    assert!(!out.contains("\x1b"));
+
+    assert!(c.matches(
+        "Bash",
+        &json!({"command": "grep -rn foo ."})
+            .as_object()
+            .unwrap()
+            .clone()
+    ));
+    assert!(c.matches(
+        "Bash",
+        &json!({"command": "rg -n foo ."})
+            .as_object()
+            .unwrap()
+            .clone()
+    ));
+    assert!(!c.matches(
+        "Bash",
+        &json!({"command": "git status"})
+            .as_object()
+            .unwrap()
+            .clone()
+    ));
+    assert!(!c.matches(
+        "Grep",
+        &json!({"pattern": "foo"}).as_object().unwrap().clone()
+    ));
+    assert!(c.matches(
+        "Bash",
+        &json!({"command": "find /Users/dev/proj -type f -name '*.ts' | xargs grep PATTERN"})
+            .as_object()
+            .unwrap()
+            .clone()
+    ));
+    assert!(c.matches(
+        "Bash",
+        &json!({"command": "find . | xargs -I {} grep PATTERN {}"})
+            .as_object()
+            .unwrap()
+            .clone()
+    ));
+
+    let pat_cases = [
+        ("grep -rn Config .", "Config"),
+        ("rg -n 'foo bar' .", "foo bar"),
+        ("grep -i -e pattern file", "pattern"),
+        ("rg --type rust fn_name .", "fn_name"),
+        ("grep -rn --include='*.go' main .", "main"),
+    ];
+    for (cmd, want) in pat_cases {
+        assert_eq!(
+            super::compact_grep::extract_grep_pattern(cmd),
+            want,
+            "cmd {}",
+            cmd
+        );
+    }
+
+    let mut b = String::new();
+    for _ in 1..=60 {
+        b.push_str("src/big.rs:000:match line\n");
+    }
+    let out = compact_with(&c, &b, "rg match .");
+    assert!(out.contains("... +50 more"), "{}", out);
+
+    let mut b = String::new();
+    for i in 0..60 {
+        for ln in 0..5 {
+            b.push_str(&format!("packages/excalidraw/src/components/Widget{:02}/handler.tsx:{}:  return processMatchedValue(input, options);\n", i, 10 + ln));
+        }
+    }
+    let out = compact_with(&c, &b, "grep -rn processMatched .");
+    assert!(out.contains("hidden (10):"), "{}", out);
+    assert!(out.contains("more matches in"), "{}", out);
+
+    let input = "packages/excalidraw/src/core/canvas/runner.rs:    let ctx = canvas.getContext(\"2d\");\npackages/excalidraw/src/core/canvas/runner.rs:    ctx.fillRect(0, 0, 10, 10);\npackages/excalidraw/src/core/canvas/runner.rs:    let other_ctx = secondary_canvas.getContext(\"2d\");\npackages/excalidraw/src/core/canvas/runner.rs:    other_ctx.clearRect(0, 0, 10, 10);\npackages/excalidraw/src/core/render/pipeline.rs:    const ctx = this.canvas.getContext(\"2d\");\npackages/excalidraw/src/core/render/pipeline.rs:    const ctx2 = self.snapshot.getContext(\"2d\");\n";
+    let out = compact_with(&c, input, "grep -r \"getContext\" /tmp/src");
+    assert!(out.contains("6 matches in 2 files"), "{}", out);
+
+    let input = "src/core/runner.rs\nsrc/core/config.rs\nsrc/render.rs\ntests/foo.rs\n";
+    let out = compact_with(&c, input, "grep -rl \"pattern\" /tmp/src");
+    assert!(out.contains("4 files"), "{}", out);
+
+    let input = "packages/excalidraw/src/core/runner.rs-9-fn before_match_setup() {\npackages/excalidraw/src/core/runner.rs-10-    let prep = something();\npackages/excalidraw/src/core/runner.rs:11:    let ctx = canvas.getContext(\"2d\");\npackages/excalidraw/src/core/runner.rs-12-    use_ctx(ctx);\npackages/excalidraw/src/core/runner.rs-13-}\npackages/excalidraw/src/core/runner.rs:42:    ctx.fillRect(0, 0, 10, 10);\npackages/excalidraw/src/core/runner.rs-43-    finalize();\n";
+    let out = compact_with(
+        &c,
+        input,
+        "grep -nC 2 \"ctx\" packages/excalidraw/src/core/runner.rs",
+    );
+    assert!(out.contains("(2 matches)"), "{}", out);
+    assert!(
+        out.contains("before_match_setup") && out.contains("finalize()"),
+        "{}",
+        out
+    );
+    assert!(
+        out.contains("    9-") || out.contains("9- fn before_match_setup"),
+        "{}",
+        out
+    );
+    assert!(out.contains("  11: "), "{}", out);
+
+    let input = "a.go:1:x\na.go:2:y\n";
+    let out = compact_with(&c, input, "grep -n x a.go");
+    assert_eq!(out, input);
+
+    let input = "12:    let response = fetch().await?;\n45:    stream.next().await;\n89:    body.parse::<Foo>()?;\n";
+    let out = compact_with(&c, input, "grep -n \"response|stream|body\" /tmp/a.rs");
+    assert!(out.contains("3 matches"), "{}", out);
+}
+
+#[test]
+fn find_tests() {
+    let c = FindCompactor;
+    let input = "./packages/excalidraw/src/core/config.rs\n./packages/excalidraw/src/core/runner.rs\n./packages/excalidraw/src/core/utils.rs\n./packages/excalidraw/src/cmds/git.rs\n./packages/excalidraw/src/cmds/grep_cmd.rs\n./packages/excalidraw/src/cmds/ls.rs\n./packages/excalidraw/src/main.rs\n./packages/excalidraw/tests/test_config.rs\n./packages/excalidraw/tests/test_runner.rs\n";
+    let out = compact_with(&c, input, "find . -name '*.rs'");
+    assert!(!out.contains("./"));
+    assert!(out.contains("9 files"), "{}", out);
+    assert!(out.contains("src/"), "{}", out);
+    assert!(out.contains("core/ (3 files)"), "{}", out);
+    assert!(out.contains("    - config.rs"), "{}", out);
+
+    let input = "/Users/foo/Projects/workspace-index/packages/excalidraw/src/components/Widget/a.go\n/Users/foo/Projects/workspace-index/packages/excalidraw/src/components/Widget/b.go\n/Users/foo/Projects/workspace-index/packages/excalidraw/src/components/Widget/c.go\n/Users/foo/Projects/workspace-index/packages/excalidraw/src/components/Widget/d.go\n/Users/foo/Projects/workspace-index/packages/excalidraw/lib/handlers/server.go\n/Users/foo/Projects/workspace-index/packages/excalidraw/lib/handlers/client.go\n";
+    let out = compact_with(&c, input, "find /Users/foo/project -name '*.go'");
+    assert!(out.contains("root:"), "{}", out);
+    assert!(!out.contains("/Users/foo/project/src/a.go"));
+
+    let mut b = String::new();
+    for i in 0..30 {
+        b.push_str(&format!(
+            "./packages/excalidraw/src/components/dir{:02}/Widget.tsx\n",
+            i
+        ));
+    }
+    let out = compact_with(&c, &b, "find . -name '*.tsx'");
+    assert!(out.contains("+10 more dirs"), "{}", out);
+
+    let mut b = String::new();
+    for i in 0..25 {
+        b.push_str(&format!("./src/file{:02}.rs\n", i));
+    }
+    let out = compact_with(&c, &b, "find . -name '*.rs'");
+    assert!(out.contains("- ... +5 more"), "{}", out);
+    assert!(!out.contains("(+5)"));
+    assert!(out.contains("hidden (5)"), "{}", out);
+    assert!(out.contains("file20.rs"), "{}", out);
+
+    let mut b = String::new();
+    let prefix = "./packages/excalidraw/src/components/widget";
+    for i in 0..10 {
+        b.push_str(&format!("{}/file{:02}.go\n", prefix, i));
+        b.push_str(&format!("{}/file{:02}.ts\n", prefix, i));
+        b.push_str(&format!("{}/file{:02}.rs\n", prefix, i));
+    }
+    let out = compact_with(&c, &b, "find . -name '*'");
+    assert!(out.contains("ext:"), "{}", out);
+
+    let out = compact_with(
+        &c,
+        "./src/a.go\n./src/b.go\n./lib/c.go\n",
+        "find . -name '*.go'",
+    );
+    assert!(!out.contains("ext:"), "{}", out);
+
+    let input = "./AGENTS.md\n./README.md\n";
+    assert_eq!(
+        compact_with(
+            &c,
+            input,
+            "find . -maxdepth 2 -name 'AGENTS.md' -o -name 'README.md'"
+        ),
+        input
+    );
+}
+
+#[test]
+fn large_inputs_are_bounded() {
+    let mut sb = String::new();
+    for i in 0..10_000 {
+        sb.push_str(&format!("abc{:07} feat: change {}\n", i, i));
+    }
+    let out = GitLogCompactor
+        .compact(&sb, &bash_ctx("git log --oneline"))
+        .unwrap();
+    assert_eq!(out.trim().split('\n').count(), 21);
+    assert_eq!(
+        out.trim().split('\n').last().unwrap(),
+        "... +9980 more commits"
+    );
+
+    let mut sb = String::new();
+    for i in 0..10_000 {
+        sb.push_str(&format!("abc{:07} HEAD@{{{}}}: commit: msg {}\n", i, i, i));
+    }
+    let out = GitReflogCompactor
+        .compact(&sb, &bash_ctx("git reflog"))
+        .unwrap();
+    assert_eq!(out.trim().split('\n').count(), 21);
+
+    let mut sb = String::new();
+    for i in 0..10_000 {
+        sb.push_str(&format!(
+            "stash@{{{}}}: WIP on main: abc{:07} subject {}\n",
+            i, i, i
+        ));
+    }
+    let out = GitStashCompactor.compact(&sb, &Context::default()).unwrap();
+    assert_eq!(out.trim().split('\n').count(), 21);
+
+    let mut sb = String::new();
+    sb.push_str("* main                abc1234 [origin/main] latest\n");
+    for i in 0..10_000 {
+        sb.push_str(&format!("  branch/{:07}    abc{:07} subject {}\n", i, i, i));
+    }
+    let out = GitBranchCompactor
+        .compact(&sb, &Context::default())
+        .unwrap();
+    assert_eq!(out.trim().split('\n').count(), 21);
+
+    let mut sb = String::new();
+    for f in 0..500 {
+        for m in 0..20 {
+            sb.push_str(&format!(
+                "src/pkg{:03}/file.go:{}:match text for {}\n",
+                f,
+                m + 1,
+                m
+            ));
+        }
+    }
+    let out = compact_with(&GrepCompactor, &sb, "grep -rn match .");
+    assert!(
+        out.len() < sb.len() / 10,
+        "raw={} out={}",
+        sb.len(),
+        out.len()
+    );
+
+    let mut sb = String::new();
+    for d in 0..100 {
+        for f in 0..100 {
+            sb.push_str(&format!("./src/pkg{:03}/file{:03}.go\n", d, f));
+        }
+    }
+    let out = compact_with(&FindCompactor, &sb, "find . -name '*.go'");
+    assert!(
+        out.len() < sb.len() / 2,
+        "raw={} out={}",
+        sb.len(),
+        out.len()
+    );
+
+    let mut sb = String::from(".\n");
+    for i in 0..10_000 {
+        sb.push_str(&format!("\u{251c}\u{2500}\u{2500} file{:05}.txt\n", i));
+    }
+    let out = TreeCompactor.compact(&sb, &Context::default()).unwrap();
+    assert!(out.matches('\n').count() <= 202);
+    assert!(out.contains("... +"));
+}

@@ -1,0 +1,97 @@
+name: release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            os_tag: Linux
+            arch_tag: x86_64
+          - os: macos-latest
+            os_tag: Darwin
+            arch_tag: arm64
+          - os: windows-latest
+            os_tag: Windows
+            arch_tag: x86_64
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache cargo
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --locked
+
+      - name: Package (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          ver="${GITHUB_REF_NAME#v}"
+          archive="token-saver_${ver}_${{ matrix.os_tag }}_${{ matrix.arch_tag }}.tar.gz"
+          mkdir -p dist/pkg
+          cp target/release/token-saver dist/pkg/token-saver
+          cp LICENSE README.md dist/pkg/
+          tar -czf "dist/${archive}" -C dist/pkg .
+          rm -rf dist/pkg
+          (cd dist && sha256sum "${archive}" > "checksums-${archive}.txt")
+
+      - name: Package (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $ver = $env:GITHUB_REF_NAME.TrimStart('v')
+          $archive = "token-saver_${ver}_${{ matrix.os_tag }}_${{ matrix.arch_tag }}.zip"
+          New-Item -ItemType Directory -Force dist/pkg | Out-Null
+          Copy-Item target/release/token-saver.exe dist/pkg/token-saver.exe
+          Copy-Item LICENSE, README.md dist/pkg/
+          Compress-Archive -Path dist/pkg/* -DestinationPath "dist/$archive"
+          Remove-Item -Recurse -Force dist/pkg
+          $hash = (Get-FileHash "dist/$archive" -Algorithm SHA256).Hash.ToLower()
+          "$hash  $archive" | Out-File -Encoding ascii "dist/checksums-$archive.txt"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: token-saver-${{ matrix.os_tag }}-${{ matrix.arch_tag }}
+          path: dist/*
+
+  release:
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: token-saver-*
+          path: dist
+          merge-multiple: true
+
+      - name: Build checksums.txt
+        run: cat dist/checksums-*.txt > dist/checksums.txt
+
+      - name: Publish release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/checksums.txt

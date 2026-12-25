@@ -1,0 +1,15 @@
+[package]
+name = "token-saver"
+version = "0.1.0"
+edition = "2021"
+license = "MIT"
+description = "Local compaction proxy for AI coding agents"
+
+[dependencies]
+axum = "0.7"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "signal"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+regex = "1"
+chrono = "0.4"

@@ -1,0 +1,203 @@
+# Token Saver
+
+本地代理，用于在请求发往模型之前压缩 coding agent 的工具输出，减少无效 token 消耗。项目使用 Rust 编写，配置和启动都以 CLI 为主。
+
+> 当前版本仅针对 **Codex CLI** 使用场景整理和验证。
+
+## 当前支持范围
+
+- 仅适用于 Codex CLI，请求走 OpenAI Responses API（`/v1/responses`）。
+- 只提供本地代理端口和 CLI，不包含前端页面（没有 `/ui`、`/api/stats`）。
+- Claude Code 或其它客户端的协议处理代码仍保留在仓库中，但当前不保证可用，也不作为推荐用法。
+
+## 工作方式
+
+```text
+Codex CLI
+   │  OPENAI_BASE_URL=http://127.0.0.1:8081/v1
+   ▼
+token-saver
+   │  读取 tool output
+   │  识别 Codex exec_command 外层的 Chunk ID / Output 信封
+   │  压缩执行输出
+   │  还原信封
+   ▼
+上游 API
+```
+
+代理会处理请求中的历史 tool 输出：压缩后的内容仍随请求发送，但统计和调试记录只针对当轮新产生的工具结果。
+
+## 快速开始
+
+1. 构建：
+
+```bash
+cargo build --release --bin token-saver
+```
+
+2. 启动代理（默认监听 `127.0.0.1:8081`）：
+
+```bash
+./target/release/token-saver --port 8081
+```
+
+3. 让 Codex 指向本地端口：
+
+```bash
+export OPENAI_BASE_URL=http://127.0.0.1:8081/v1
+```
+
+也可以直接使用环境变量辅助命令：
+
+```bash
+eval "$(./target/release/token-saver env --port 8081)"
+```
+
+然后照常运行 `codex`。
+
+## 使用示例
+
+### 启动、健康检查并执行 Codex 任务
+
+```bash
+# 终端 1：启动本地代理
+./target/release/token-saver --port 8081
+
+# 终端 2：确认端口可访问
+curl -s http://127.0.0.1:8081/health
+# {"status":"ok","service":"token-saver","version":"0.1.0","upstream":""}
+
+# 把 Codex 的请求指向代理
+eval "$(./target/release/token-saver env --port 8081)"
+echo "$OPENAI_BASE_URL"
+# http://127.0.0.1:8081/v1
+
+# 正常使用 Codex
+codex "整理这个仓库的目录结构"
+```
+
+### 固定上游并开启调试转储
+
+```bash
+./target/release/token-saver \
+  --port 8081 \
+  --upstream https://api.openai.com \
+  --verbose \
+  --dump-compacted /tmp/token-saver-dump
+```
+
+运行一次 Codex 任务后，`/tmp/token-saver-dump` 中会生成每次工具调用的三份文件：
+
+```bash
+ls /tmp/token-saver-dump
+# 20261225T150000-000-Bash-call_demo.orig.txt
+# 20261225T150000-000-Bash-call_demo.comp.txt
+# 20261225T150000-000-Bash-call_demo.meta.json
+
+# 对比压缩前后内容
+diff -u /tmp/token-saver-dump/*.orig.txt /tmp/token-saver-dump/*.comp.txt
+```
+
+### 查看压缩效果
+
+每次处理完请求都会向 `~/.cache/token-saver/proxy.jsonl` 追加一行记录，可以直接用 `jq` 查看：
+
+```bash
+tail -n 1 ~/.cache/token-saver/proxy.jsonl | jq \
+  '{path, turn_index, total_original_chars, total_compacted_chars, total_saving_pct, tool: .tool_results[0]}'
+```
+
+示例输出：
+
+```json
+{
+  "path": "/v1/responses",
+  "turn_index": 1,
+  "total_original_chars": 277,
+  "total_compacted_chars": 102,
+  "total_saving_pct": 64,
+  "tool": {
+    "tool_use_id": "call_demo",
+    "tool_name": "Bash",
+    "input_summary": "git status",
+    "original_chars": 277,
+    "compacted_chars": 102,
+    "saving_pct": 64,
+    "compactor": "git_status"
+  }
+}
+```
+
+### 查看 CLI 帮助
+
+```bash
+./target/release/token-saver --help
+./target/release/token-saver env --help
+./target/release/token-saver --version
+```
+
+## 配置
+
+配置优先级：命令行参数 > 配置文件 > 内置默认值。
+
+默认配置文件路径：`$XDG_CONFIG_HOME/token-saver/config.json`，未设置 XDG 时使用 `~/.config/token-saver/config.json`。文件不存在时直接使用默认值。
+
+```json
+{
+  "upstream": "",
+  "port": 8081,
+  "verbose": false,
+  "dump_dir": ""
+}
+```
+
+- `upstream`：留空时根据请求路径自动选择上游；也可以固定为例如 `https://api.openai.com`。
+- `port`：代理监听端口，默认 `8081`。
+- `verbose`：打印请求转发日志。
+- `dump_dir`：调试目录，非空时保存每次工具输出的原始内容、压缩后内容和元信息。
+
+常用 CLI 参数：
+
+```text
+token-saver [--config PATH] [--port PORT] [--upstream URL] [--verbose] [--dump-compacted DIR]
+token-saver env [--host HOST] [--port PORT] [--config PATH]
+token-saver --version
+```
+
+Codex 订阅登录的用户信息会尝试从 `$CODEX_HOME/auth.json`（默认 `~/.codex/auth.json`）读取。
+
+## 已内置的压缩器
+
+针对 Bash 命令输出：
+
+- `git status`（跳过 `--porcelain` / `-s` 等机器可读格式）
+- `git diff`、`git show`
+- `git log --oneline`（遇到搜索/过滤类参数时不截断）
+- `git branch`、`git reflog`、`git stash list`
+- `ls`（短列表、`-l`、`-R`）
+- `grep` / `rg`
+- `find`
+- `tree`
+
+压缩器如果算出的结果比原始输出更长，会放弃改写并原样返回。
+
+## 日志与调试
+
+- JSONL 记录：默认写入 `~/.cache/token-saver/proxy.jsonl`。
+- 健康检查：`GET /health`。
+- 调试转储：使用 `--dump-compacted <dir>` 后，每次工具调用会生成：
+  - `<name>.orig.txt`
+  - `<name>.comp.txt`
+  - `<name>.meta.json`
+
+## 开发
+
+```bash
+cargo fmt --all -- --check
+cargo test --all-targets
+cargo build --release --locked
+```
+
+## 许可证
+
+MIT License，详见 [LICENSE](LICENSE)。

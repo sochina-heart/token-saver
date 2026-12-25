@@ -1,0 +1,117 @@
+use serde::{Deserialize, Serialize};
+use std::fs::{File, OpenOptions};
+use std::io::Write;
+use std::path::PathBuf;
+use std::sync::Mutex;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ToolResult {
+    #[serde(rename = "tool_use_id")]
+    pub tool_use_id: String,
+    #[serde(rename = "tool_name")]
+    pub tool_name: String,
+    #[serde(rename = "input_summary")]
+    pub input_summary: String,
+    #[serde(rename = "original_chars")]
+    pub original_chars: usize,
+    #[serde(rename = "compacted_chars")]
+    pub compacted_chars: usize,
+    #[serde(rename = "saving_pct")]
+    pub saving_pct: i64,
+    #[serde(rename = "compactor")]
+    pub compactor: String,
+    #[serde(rename = "file_path", skip_serializing_if = "String::is_empty")]
+    pub file_path: String,
+    #[serde(rename = "read_range", skip_serializing_if = "Option::is_none")]
+    pub read_range: Option<ReadRange>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReadRange {
+    #[serde(rename = "from", skip_serializing_if = "is_zero")]
+    pub from: i64,
+    #[serde(rename = "to", skip_serializing_if = "is_zero")]
+    pub to: i64,
+}
+
+fn is_zero(v: &i64) -> bool {
+    *v == 0
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct Entry {
+    #[serde(rename = "ts")]
+    pub timestamp: i64,
+    #[serde(rename = "path")]
+    pub path: String,
+    #[serde(rename = "tool_results")]
+    pub tool_results: Vec<ToolResult>,
+    #[serde(rename = "total_original_chars")]
+    pub total_original: usize,
+    #[serde(rename = "total_compacted_chars")]
+    pub total_compacted: usize,
+    #[serde(rename = "total_saving_pct")]
+    pub total_saving_pct: i64,
+    #[serde(rename = "turn_index", skip_serializing_if = "is_zero_i64")]
+    pub turn_index: i64,
+}
+
+fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
+pub struct Logger {
+    inner: Mutex<Inner>,
+}
+
+struct Inner {
+    file: Option<File>,
+}
+
+fn log_path() -> PathBuf {
+    match std::env::var_os("HOME") {
+        Some(home) if !home.is_empty() => PathBuf::from(home)
+            .join(".cache")
+            .join("token-saver")
+            .join("proxy.jsonl"),
+        _ => PathBuf::from(".cache/token-saver/proxy.jsonl"),
+    }
+}
+
+impl Logger {
+    #[cfg(test)]
+    pub fn in_memory() -> Self {
+        Self {
+            inner: Mutex::new(Inner { file: None }),
+        }
+    }
+
+    pub fn new() -> Self {
+        let path = log_path();
+        if let Some(dir) = path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+
+        let file = match OpenOptions::new().create(true).append(true).open(&path) {
+            Ok(f) => Some(f),
+            Err(e) => {
+                eprintln!("warning: cannot open log file {}: {}", path.display(), e);
+                None
+            }
+        };
+
+        Self {
+            inner: Mutex::new(Inner { file }),
+        }
+    }
+
+    pub fn log(&self, e: &Entry) {
+        let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(file) = inner.file.as_mut() {
+            if let Ok(line) = serde_json::to_string(e) {
+                let _ = file.write_all(line.as_bytes());
+                let _ = file.write_all(b"\n");
+            }
+        }
+    }
+}
