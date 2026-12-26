@@ -868,6 +868,74 @@ async fn handler_forwards_to_upstream() {
 }
 
 #[tokio::test]
+async fn handler_decodes_zstd_request_and_drops_content_encoding() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let seen_encoding: Arc<std::sync::Mutex<Option<String>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let seen = seen_encoding.clone();
+    let app = Router::new().fallback(move |req: AxumRequest| {
+        let seen = seen.clone();
+        async move {
+            let enc = req
+                .headers()
+                .get("content-encoding")
+                .and_then(|v| v.to_str().ok())
+                .map(str::to_string);
+            *seen.lock().unwrap() = enc;
+            echo(req).await
+        }
+    });
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let p = new_test_proxy(&format!("http://{}", addr));
+    let raw_status = git_status_output();
+    let req_body = build_responses_request_body(
+        "call_zstd",
+        "function_call",
+        "exec_command",
+        r#"{"cmd":"git status"}"#,
+        &raw_status,
+    );
+    let compressed = zstd::stream::encode_all(&req_body[..], 3).unwrap();
+    let req = AxumRequest::builder()
+        .method("POST")
+        .uri("/backend-api/codex/responses")
+        .header("content-type", "application/json")
+        .header("content-encoding", "zstd")
+        .body(Body::from(compressed))
+        .unwrap();
+    let resp = p.handle_request(req).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(seen_encoding.lock().unwrap().as_deref(), None);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let forwarded: Value = serde_json::from_slice(&bytes).unwrap();
+    let output = forwarded["input"][1]["output"].as_str().unwrap();
+    assert!(!output.contains("(use \"git add\""), "{}", output);
+    assert!(output.len() < raw_status.len());
+
+    let malformed = b"not-zstd-bytes".to_vec();
+    let req = AxumRequest::builder()
+        .method("POST")
+        .uri("/v1/responses")
+        .header("content-type", "application/json")
+        .header("content-encoding", "zstd")
+        .body(Body::from(malformed.clone()))
+        .unwrap();
+    let resp = p.handle_request(req).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(seen_encoding.lock().unwrap().as_deref(), Some("zstd"));
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(bytes.as_ref(), malformed.as_slice());
+}
+
+#[tokio::test]
 async fn handler_no_upstream_and_upstream_error() {
     let p = new_test_proxy("");
     let req = AxumRequest::builder()

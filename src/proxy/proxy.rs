@@ -77,7 +77,13 @@ impl Proxy {
             .get("content-type")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        let (new_body, entry) = self.process_request(&body_bytes, &method, &path, content_type);
+        let content_encoding = headers
+            .get("content-encoding")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        let decoded_body = decode_request_body(&body_bytes, content_encoding);
+        let request_body = decoded_body.as_deref().unwrap_or(&body_bytes);
+        let (new_body, entry) = self.process_request(request_body, &method, &path, content_type);
 
         let mut upstream_url = format!("{}{}", upstream, path);
         if !query.is_empty() {
@@ -102,6 +108,7 @@ impl Proxy {
                 || lower == "connection"
                 || lower == "transfer-encoding"
                 || lower == "content-length"
+                || (decoded_body.is_some() && lower == "content-encoding")
             {
                 continue;
             }
@@ -466,6 +473,13 @@ impl Proxy {
             }
         }
         modified
+    }
+}
+
+fn decode_request_body(body: &[u8], content_encoding: &str) -> Option<Vec<u8>> {
+    match content_encoding.trim().to_ascii_lowercase().as_str() {
+        "zstd" => zstd::stream::decode_all(body).ok(),
+        _ => None,
     }
 }
 
