@@ -32,6 +32,12 @@ pub struct ToolResult {
         skip_serializing_if = "Option::is_none"
     )]
     pub read_range: Option<ReadRange>,
+    #[serde(
+        rename = "recall_id",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub recall_id: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -163,6 +169,7 @@ mod tests {
         assert_eq!(parsed.tool_results.len(), 1);
         assert_eq!(parsed.tool_results[0].file_path, "");
         assert!(parsed.tool_results[0].read_range.is_none());
+        assert_eq!(parsed.tool_results[0].recall_id, "");
     }
 }
 

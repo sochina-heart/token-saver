@@ -861,21 +861,69 @@ fn recall_hint_is_added_only_for_truncated_output_with_saving_room() {
         "line\n".repeat(20),
         "line\n".repeat(20)
     );
-    let got = with_recall_hint(&raw, compacted.clone());
+    let (got, archived_id) = archive_compaction(&raw, compacted.clone());
     assert!(got.starts_with(&compacted));
     let id = got
         .split_once("tks recall ")
         .and_then(|(_, rest)| rest.strip_suffix(']'))
         .expect("recall id in hint");
     assert_eq!(id.len(), 16);
+    assert_eq!(id, archived_id);
     assert_eq!(crate::recall::load(id).unwrap(), raw);
 
     let plain = "compacted without marker".to_string();
-    assert_eq!(with_recall_hint(&raw, plain.clone()), plain);
+    let (plain_out, plain_id) = archive_compaction(&raw, plain.clone());
+    assert_eq!(plain_out, plain);
+    assert_eq!(plain_id, crate::recall::content_id(&raw));
+    assert_eq!(crate::recall::load(&plain_id).unwrap(), raw);
 
     let close = "... omitted 1 lines ...\nshort";
     let tiny_raw = format!("{}xxxxxxxxxx", close);
-    assert_eq!(with_recall_hint(&tiny_raw, close.to_string()), close);
+    let (tiny_out, tiny_id) = archive_compaction(&tiny_raw, close.to_string());
+    assert_eq!(tiny_out, close);
+    assert_eq!(tiny_id, crate::recall::content_id(&tiny_raw));
+    assert_eq!(crate::recall::load(&tiny_id).unwrap(), tiny_raw);
+}
+
+#[test]
+fn accepted_rewrite_records_recall_id_and_archives_original() {
+    let p = new_test_proxy("https://example.com");
+    let raw = git_status_output();
+    let body = build_responses_request_body(
+        "call_archive",
+        "function_call",
+        "exec_command",
+        r#"{"cmd":"git status"}"#,
+        &raw,
+    );
+    let (_, entry) = p.process_request(&body, "POST", "/v1/responses", "application/json");
+    let entry = entry.expect("entry");
+    let tr = &entry.tool_results[0];
+    assert_eq!(tr.compactor, "git_status");
+    assert_eq!(tr.recall_id, crate::recall::content_id(&raw));
+    assert_eq!(crate::recall::load(&tr.recall_id).unwrap(), raw);
+    let json = serde_json::to_value(tr).unwrap();
+    assert_eq!(json["recall_id"], tr.recall_id);
+}
+
+#[test]
+fn passthrough_rewrite_has_no_recall_id() {
+    let p = new_test_proxy("https://example.com");
+    let body = build_responses_request_body(
+        "call_plain",
+        "function_call",
+        "exec_command",
+        r#"{"cmd":"echo hi"}"#,
+        "hi\n",
+    );
+    let (_, entry) = p.process_request(&body, "POST", "/v1/responses", "application/json");
+    let entry = entry.expect("entry");
+    assert_eq!(entry.tool_results[0].compactor, "passthrough");
+    assert!(entry.tool_results[0].recall_id.is_empty());
+    assert!(serde_json::to_value(&entry.tool_results[0])
+        .unwrap()
+        .get("recall_id")
+        .is_none());
 }
 
 #[test]

@@ -5,6 +5,8 @@ use std::time::SystemTime;
 
 const MAX_ENTRIES: usize = 500;
 const KEEP_ENTRIES: usize = 400;
+const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+const KEEP_TOTAL_BYTES: u64 = 48 * 1024 * 1024;
 
 pub fn default_dir() -> PathBuf {
     if let Ok(value) = std::env::var("TOKEN_SAVER_RECALL_DIR") {
@@ -86,26 +88,38 @@ fn prune(dir: &Path) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
-    let mut files: Vec<(SystemTime, PathBuf)> = entries
+    let mut files: Vec<(SystemTime, usize, PathBuf)> = entries
         .filter_map(|e| e.ok())
         .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("txt"))
         .filter_map(|e| {
-            let modified = e.metadata().ok()?.modified().ok()?;
-            Some((modified, e.path()))
+            let meta = e.metadata().ok()?;
+            let modified = meta.modified().ok()?;
+            Some((modified, meta.len() as usize, e.path()))
         })
         .collect();
-    if files.len() <= MAX_ENTRIES {
+    let total: usize = files.iter().map(|(_, len, _)| *len).sum();
+    if files.len() <= MAX_ENTRIES && total as u64 <= MAX_TOTAL_BYTES {
         return;
     }
-    files.sort_by_key(|(modified, _)| *modified);
-    let remove = files.len().saturating_sub(KEEP_ENTRIES);
-    for (_, path) in files.into_iter().take(remove) {
-        let _ = fs::remove_file(path);
+    files.sort_by_key(|(modified, _, _)| *modified);
+    let mut files_left = files.len();
+    let mut bytes_left = total;
+    for (_, len, path) in files {
+        if files_left <= KEEP_ENTRIES && bytes_left <= KEEP_TOTAL_BYTES as usize {
+            break;
+        }
+        if fs::remove_file(path).is_ok() {
+            files_left -= 1;
+            bytes_left = bytes_left.saturating_sub(len);
+        }
     }
 }
 
 pub fn store_in(dir: &Path, raw: &str) -> Result<String, String> {
     ensure_dir(dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
+    // Trim before adding the new entry so the just-written output is never
+    // evicted as an oldest tie.
+    prune(dir);
     for salt in 0..8u32 {
         let id = salted_id(raw, salt);
         let path = dir.join(format!("{}.txt", id));
@@ -118,7 +132,6 @@ pub fn store_in(dir: &Path, raw: &str) -> Result<String, String> {
             Ok(mut file) => {
                 file.write_all(raw.as_bytes())
                     .map_err(|e| format!("cannot write {}: {}", path.display(), e))?;
-                prune(dir);
                 return Ok(id);
             }
             Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
@@ -220,5 +233,18 @@ mod tests {
         assert_eq!(salted_id("x", 0), content_id("x"));
         assert_ne!(salted_id("x", 1), content_id("x"));
         assert_eq!(salted_id("x", 1).len(), 16);
+    }
+
+    #[test]
+    fn prune_trims_entries_to_keep_limit() {
+        let dir = temp_dir();
+        fs::create_dir_all(&dir).unwrap();
+        for i in 0..(MAX_ENTRIES + 5) {
+            fs::write(dir.join(format!("{:016x}.txt", i)), "x").unwrap();
+        }
+        prune(&dir);
+        let left = fs::read_dir(&dir).unwrap().count();
+        assert_eq!(left, KEEP_ENTRIES);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -422,8 +422,11 @@ impl Proxy {
             let worth = result.changed && savings_reach_threshold(raw.len(), result.output.len());
             let final_out;
             let compactor;
+            let recall_id;
             if worth {
-                final_out = with_recall_hint(&raw, result.output.clone());
+                let (archived_out, id) = archive_compaction(&raw, result.output.clone());
+                final_out = archived_out;
+                recall_id = id;
                 set_text_content(b, &final_out);
                 patches.push(OutputPatch {
                     id: tool_use_id.clone(),
@@ -434,6 +437,7 @@ impl Proxy {
                 compactor = result.compactor_name.as_str();
             } else {
                 final_out = raw.clone();
+                recall_id = String::new();
                 compactor = if result.changed {
                     BELOW_THRESHOLD_COMPACTOR
                 } else {
@@ -446,6 +450,7 @@ impl Proxy {
                 &raw,
                 &final_out,
                 compactor,
+                &recall_id,
             ));
             dump_artifact(self, &tool_use_id, tu, &raw, &final_out, compactor);
         }
@@ -519,8 +524,11 @@ impl Proxy {
             let worth = result.changed && savings_reach_threshold(raw.len(), candidate.len());
             let final_out;
             let compactor;
+            let recall_id;
             if worth {
-                final_out = with_recall_hint(&raw, candidate);
+                let (archived_out, id) = archive_compaction(&raw, candidate);
+                final_out = archived_out;
+                recall_id = id;
                 set_responses_output_text(block, &final_out);
                 patches.push(OutputPatch {
                     id: call_id.clone(),
@@ -531,6 +539,7 @@ impl Proxy {
                 compactor = result.compactor_name.as_str();
             } else {
                 final_out = raw.clone();
+                recall_id = String::new();
                 compactor = if result.changed {
                     BELOW_THRESHOLD_COMPACTOR
                 } else {
@@ -538,7 +547,7 @@ impl Proxy {
                 };
             }
             entry.tool_results.push(telemetry_for_final(
-                &call_id, tu, &raw, &final_out, compactor,
+                &call_id, tu, &raw, &final_out, compactor, &recall_id,
             ));
             dump_artifact(self, &call_id, tu, &raw, &final_out, compactor);
         }
@@ -554,30 +563,26 @@ fn needs_recall_hint(text: &str) -> bool {
     text.contains("... omitted ") || text.contains("... +")
 }
 
-/// Attach a recall id only when the compacted output visibly dropped lines
-/// and the suffix still leaves the rewrite above the savings threshold.
-pub(super) fn with_recall_hint(raw: &str, compacted: String) -> String {
-    if !needs_recall_hint(&compacted) {
-        return compacted;
-    }
-    let id = recall::content_id(raw);
-    let hint = format!("\n[token-saver recall: tks recall {}]", id);
-    if !savings_reach_threshold(raw.len(), compacted.len() + hint.len()) {
-        return compacted;
-    }
-    match recall::store(raw) {
-        Ok(stored_id) => {
-            let hint = format!("\n[token-saver recall: tks recall {}]", stored_id);
-            if savings_reach_threshold(raw.len(), compacted.len() + hint.len()) {
-                format!("{}{}", compacted, hint)
-            } else {
-                compacted
-            }
-        }
+/// Archive the original output for every accepted rewrite. When the compacted
+/// output visibly dropped lines and the hint still leaves the rewrite above
+/// the savings threshold, append a short recall suffix pointing at the archive.
+/// Returns the final compacted text and the recall id (empty if not archived).
+pub(super) fn archive_compaction(raw: &str, compacted: String) -> (String, String) {
+    let id = match recall::store(raw) {
+        Ok(id) => id,
         Err(e) => {
             eprintln!("warning: cannot store recall output: {}", e);
-            compacted
+            return (compacted, String::new());
         }
+    };
+    if !needs_recall_hint(&compacted) {
+        return (compacted, id);
+    }
+    let hint = format!("\n[token-saver recall: tks recall {}]", id);
+    if savings_reach_threshold(raw.len(), compacted.len() + hint.len()) {
+        (format!("{}{}", compacted, hint), id)
+    } else {
+        (compacted, id)
     }
 }
 
@@ -984,6 +989,7 @@ pub(super) fn telemetry_for_final(
     raw: &str,
     final_out: &str,
     compactor_name: &str,
+    recall_id: &str,
 ) -> ToolResult {
     let (path, rng) = tool_read_target(tu);
     let original = raw.len();
@@ -1003,6 +1009,7 @@ pub(super) fn telemetry_for_final(
         compactor: compactor_name.to_string(),
         file_path: path,
         read_range: rng,
+        recall_id: recall_id.to_string(),
     }
 }
 

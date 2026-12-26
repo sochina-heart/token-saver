@@ -1158,6 +1158,7 @@ mod tests {
             compactor: compactor.to_string(),
             file_path: String::new(),
             read_range: None,
+            recall_id: String::new(),
         }
     }
 
