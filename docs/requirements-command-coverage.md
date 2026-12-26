@@ -6,6 +6,7 @@
 
 - 不改写 Codex 将要执行的命令。
 - 不实现 RTK proxy 的 CCR、原文回取、通用 pipeline。
+- 原始命令任一段以 `rtk` 开头时整段透传，不再剥离 `rtk` 前缀二次压缩；`rtk read` 仍纳入文件正文保护兜底。
 - 不压缩 `cat` / `sed` / `nl` / `head` 读到的文件正文。源码文件的 `tail` 同样透传；日志文件的 `tail` 按已实现的日志规则处理。
 - 不压缩 `apply_patch`、普通 MCP 业务结果、网页搜索结果；不做通用 JSON 压缩。
 - 不把 RTK 的 90 多条 rewrite 规则一次性搬完。长尾命令按生态分批。

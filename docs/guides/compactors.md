@@ -1,6 +1,6 @@
 # 已内置的压缩器
 
-针对 Bash 命令输出。code mode 的 `exec` 会先抽出单条 `exec_command` 或可识别的 MCP 远程 shell 命令，再走同一套压缩器。单一生产者直接压缩；`cd <dir> &&`、环境变量赋值、`rtk`、`timeout`、`sudo` 和 `env` 前缀可以保留。用 `echo ---` / `echo ===` 分隔的复合命令会按分隔线切开，对每段分别匹配压缩器后再原样拼回分隔线；输出中找不到对应分隔线或段数对不上时整段透传（级别 3/4 仍按未匹配规则清理）。
+针对 Bash 命令输出。code mode 的 `exec` 会先抽出单条 `exec_command` 或可识别的 MCP 远程 shell 命令，再走同一套压缩器。单一生产者直接压缩；`cd <dir> &&`、环境变量赋值、`timeout`、`sudo` 和 `env` 前缀可以保留；带 `rtk` 前缀（或复合命令任一段以 `rtk` 开头）的命令整段透传，不二次压缩 rtk 的输出。用 `echo ---` / `echo ===` 分隔的复合命令会按分隔线切开，对每段分别匹配压缩器后再原样拼回分隔线；输出中找不到对应分隔线或段数对不上时整段透传（级别 3/4 仍按未匹配规则清理）。
 
 - `git status`（跳过 `--porcelain` / `-s` / `-sb` / `-z` 等机器可读格式，以及 `-v` / `--verbose` 带 diff 的输出；`--ignored` 的忽略文件和 `--show-stash` 的 stash 提示保持原分类）
 - `git diff`、`git show`。`git show` 只有在输出是 unified diff 时才按 diff 规则压缩；`git show HEAD:path` 这类 blob 内容保持原文。`--stat` / `--numstat` / `--shortstat` / `--name-only` / `--name-status` / `--summary` / `--raw` / `--dirstat` 这类文件列表和变更统计保持原文，级别 3/4 也不截断

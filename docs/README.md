@@ -19,6 +19,8 @@
 |---|---|
 | [命令覆盖需求](requirements-command-coverage.md) | 尚未实现的 P2 命令、明确透传的边界与压缩行为规则 |
 | [复合命令分段压缩](plans/2026-12-25-compound-command-compaction.md) | 需求背景、使用场景、范围、验收标准与实现记录 |
+| [rtk 命令透传](plans/2026-12-26-rtk-command-passthrough.md) | 避免与 Codex rtk hook 二次压缩，`rtk` 前缀命令整段透传 |
+| [Codex zstd 请求体解码](plans/2026-12-26-codex-zstd-request-decoding.md) | 解码 Codex 0.180 的 zstd 压缩请求体后走压缩与日志链路 |
 
 ## 发布
 
