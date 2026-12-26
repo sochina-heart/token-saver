@@ -1,6 +1,15 @@
 # token-saver 版本说明
 
-当前版本为 `2026.12.26.21.06.23`，对应仓库根目录 `VERSION`。
+当前版本为 `2026.12.26.22.08.52`，对应仓库根目录 `VERSION`。
+
+## 2026.12.26.22.08.52
+
+- Prompt cache 历史冻结：只压缩当前轮新到达的工具输出，旧历史工具结果保持原字节透传。
+- `tks gain` 从上游 JSON/SSE usage 记录 `prompt_tokens`、`cached_tokens`、`cache_hit_pct` 并显示 `Prompt cache hit`；JSON 汇总包含对应字段。
+- 压缩改写采用 16 字符最小收益阈值（不达标记为 `below_threshold`）；新增会话级 prompt cache 熔断，曾命中后连续两次大 prompt 零命中时 600 秒内透传。
+- 字节级请求改写失败时保持原始请求体透传，不再回退全量重序列化，避免破坏 prompt cache 前缀。
+- 每次被采纳改写的原文归档到本地并记录 `recall_id`；新增 `tks recall <id>` 回取、`tks recall --purge --yes` 清理、14 天过期、条数/体积上限、并发锁与归档失败回退（`recall_error`）。
+
 
 ## 2026.12.26.21.06.23
 
