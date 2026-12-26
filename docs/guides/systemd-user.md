@@ -6,11 +6,12 @@
 
 ```bash
 install -Dm755 target/release/token-saver ~/.local/bin/token-saver
+ln -sfn token-saver ~/.local/bin/tks
 mkdir -p ~/.config/token-saver
 cat > ~/.config/token-saver/config.json <<'EOF'
 {
-  "upstream": "http://127.0.0.1:3425",
-  "port": 8082,
+  "upstream": "",
+  "port": 8081,
   "verbose": false,
   "dump_dir": "",
   "level": 2
@@ -18,13 +19,13 @@ cat > ~/.config/token-saver/config.json <<'EOF'
 EOF
 ```
 
-`upstream` 和 `port` 按实际环境修改，`port` 不能与已有服务冲突。
+`upstream` 和 `port` 按实际环境修改。`upstream` 留空时按请求路径选择上游；`port` 不能与已有服务冲突。
 
 2. 创建用户服务单元 `~/.config/systemd/user/token-saver.service`：
 
 ```ini
 [Unit]
-Description=token-saver -- Codex/Claude tool-output compaction proxy
+Description=token-saver -- Codex CLI tool-output compaction proxy
 After=network-online.target
 
 [Service]
@@ -43,7 +44,7 @@ WantedBy=default.target
 systemctl --user daemon-reload
 systemctl --user enable --now token-saver.service
 systemctl --user status token-saver.service
-curl -s http://127.0.0.1:8082/health
+curl -s http://127.0.0.1:8081/health
 ```
 
 4. 日常管理：
@@ -56,7 +57,7 @@ journalctl --user -u token-saver.service -f
 
 用户级服务默认在用户登录后启动；如需开机即运行（无需登录），执行 `loginctl enable-linger $USER`。
 
-更新版本时重新构建并执行 `install -Dm755 target/release/token-saver ~/.local/bin/token-saver`，再重启服务即可。
+更新版本时重新构建并执行 `install -Dm755 target/release/token-saver ~/.local/bin/token-saver` 和 `ln -sfn token-saver ~/.local/bin/tks`，再重启服务即可。日常查看节省统计用 `tks gain`。
 
 ---
 

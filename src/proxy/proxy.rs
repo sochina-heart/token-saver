@@ -15,7 +15,10 @@ use super::codex_auth::{is_codex_subscription_upstream, CodexAuthSource};
 use super::dump::dump_artifact;
 use super::envelope::{compact_mcp_shell_payload, split_codex_envelope};
 use super::exec_js::{extract_exec_command, extract_mcp_command, is_mcp_remote_shell};
-use super::session::turn_index;
+use super::json_rewrite::{rewrite_tool_outputs, OutputKind, OutputPatch};
+use super::session::{request_cwd, turn_index};
+
+const MAX_REQUEST_BODY: usize = 32 * 1024 * 1024;
 
 pub const ANTHROPIC_API: &str = "https://api.anthropic.com";
 pub const OPENAI_API: &str = "https://api.openai.com";
@@ -63,7 +66,7 @@ impl Proxy {
             );
         }
 
-        let body_bytes = match axum::body::to_bytes(body, usize::MAX).await {
+        let body_bytes = match axum::body::to_bytes(body, MAX_REQUEST_BODY).await {
             Ok(b) => b,
             Err(_) => {
                 return error_response(StatusCode::BAD_REQUEST, "failed to read request body")
@@ -251,6 +254,7 @@ impl Proxy {
             path: path.to_string(),
             turn_index: turn_index(&req),
             level: self.cfg.registry.level().get(),
+            cwd: request_cwd(&req),
             ..Default::default()
         };
 
@@ -265,17 +269,18 @@ impl Proxy {
             .map(|a| !a.is_empty())
             .unwrap_or(false);
 
+        let mut patches = Vec::new();
         let modified = if has_messages {
             let messages = req
                 .get_mut("messages")
                 .and_then(Value::as_array_mut)
                 .unwrap();
             let tool_use_map = build_tool_use_map(messages);
-            self.process_messages_request(messages, &tool_use_map, &mut entry)
+            self.process_messages_request(messages, &tool_use_map, &mut entry, &mut patches)
         } else if has_input {
             let input = req.get_mut("input").and_then(Value::as_array_mut).unwrap();
             let tool_use_map = build_responses_tool_use_map(input);
-            self.process_responses_request(input, &tool_use_map, &mut entry)
+            self.process_responses_request(input, &tool_use_map, &mut entry, &mut patches)
         } else {
             return (body.to_vec(), None);
         };
@@ -293,6 +298,10 @@ impl Proxy {
             return (body.to_vec(), Some(entry));
         }
 
+        if let Some(rewritten) = rewrite_tool_outputs(body, &patches) {
+            return (rewritten, Some(entry));
+        }
+
         match serde_json::to_vec(&req) {
             Ok(new_body) => (new_body, Some(entry)),
             Err(_) => (body.to_vec(), Some(entry)),
@@ -304,6 +313,7 @@ impl Proxy {
         messages: &mut Vec<Value>,
         tool_use_map: &HashMap<String, ToolUse>,
         entry: &mut Entry,
+        patches: &mut Vec<OutputPatch>,
     ) -> bool {
         if tool_use_map.is_empty() {
             return false;
@@ -355,6 +365,11 @@ impl Proxy {
                 if result.changed {
                     final_out = result.output.clone();
                     set_text_content(b, &final_out);
+                    patches.push(OutputPatch {
+                        id: tool_use_id.clone(),
+                        kind: OutputKind::Anthropic,
+                        new_text: final_out.clone(),
+                    });
                     modified = true;
                 } else {
                     final_out = raw.clone();
@@ -387,6 +402,7 @@ impl Proxy {
         input: &mut Vec<Value>,
         tool_use_map: &HashMap<String, ToolUse>,
         entry: &mut Entry,
+        patches: &mut Vec<OutputPatch>,
     ) -> bool {
         if tool_use_map.is_empty() {
             return false;
@@ -429,6 +445,11 @@ impl Proxy {
                     final_out = result.output.clone();
                 }
                 set_responses_output_text(block, &final_out);
+                patches.push(OutputPatch {
+                    id: call_id.clone(),
+                    kind: OutputKind::Responses,
+                    new_text: final_out.clone(),
+                });
                 modified = true;
             } else {
                 final_out = raw.clone();
@@ -735,6 +756,9 @@ pub(super) fn normalize_responses_tool_use(
     match name {
         "exec_command" => {
             let mut cmd = extract_json_string_field(arguments, "cmd");
+            if cmd.is_empty() {
+                cmd = extract_json_string_field(arguments, "command");
+            }
             if cmd.is_empty() {
                 cmd = input_text.to_string();
             }

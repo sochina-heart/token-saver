@@ -1,5 +1,70 @@
 use super::filter::{cap_lines, is_error_line, join_lines, prepare_log, tail_window};
-use super::match_cmd::{bash_argv, first_positional, program_name};
+use super::match_cmd::{bash_argv, first_command, program_name};
+
+const DOCKER_VALUE_FLAGS: &[&str] = &[
+    "-H",
+    "--host",
+    "--config",
+    "-c",
+    "--context",
+    "-l",
+    "--log-level",
+    "--tlscacert",
+    "--tlscert",
+    "--tlskey",
+];
+const PODMAN_VALUE_FLAGS: &[&str] = &[
+    "--url",
+    "--connection",
+    "-c",
+    "--identity",
+    "--log-level",
+    "--root",
+    "--runroot",
+    "--storage-driver",
+    "--tmpdir",
+    "--runtime",
+    "--cgroup-manager",
+    "--events-backend",
+    "--signature-policy",
+    "--network-cmd-path",
+];
+const COMPOSE_VALUE_FLAGS: &[&str] = &[
+    "-f",
+    "--file",
+    "-p",
+    "--project-name",
+    "--project-directory",
+    "--env-file",
+    "--profile",
+    "--ansi",
+    "--progress",
+    "--parallel",
+    "-H",
+    "--host",
+    "--log-level",
+    "--tlscacert",
+    "--tlscert",
+    "--tlskey",
+];
+const SYSTEMCTL_VALUE_FLAGS: &[&str] = &[
+    "-H",
+    "--host",
+    "-M",
+    "--machine",
+    "--root",
+    "-t",
+    "--type",
+    "-p",
+    "--property",
+    "-n",
+    "--lines",
+    "-o",
+    "--output",
+    "--state",
+    "-s",
+    "--signal",
+];
 use super::util::cap_head_lines;
 use super::{Compactor, Context, ToolInput};
 
@@ -37,7 +102,10 @@ impl Compactor for SystemctlCompactor {
             return false;
         };
         program_name(argv.first().map(|s| s.as_str()).unwrap_or("")) == "systemctl"
-            && matches!(first_positional(&argv), Some("status" | "list-units"))
+            && matches!(
+                first_command(&argv, SYSTEMCTL_VALUE_FLAGS),
+                Some("status" | "list-units")
+            )
     }
 
     fn compact(&self, raw: &str, ctx: &Context) -> std::result::Result<String, String> {
@@ -120,17 +188,58 @@ fn is_docker_like(argv: &[String]) -> bool {
 fn docker_sub(argv: &[String]) -> String {
     let p = program_name(argv.first().map(|s| s.as_str()).unwrap_or(""));
     if p == "docker-compose" {
-        return first_positional(argv).unwrap_or("").to_string();
+        return first_command(argv, COMPOSE_VALUE_FLAGS)
+            .unwrap_or("")
+            .to_string();
     }
-    if first_positional(argv) == Some("compose") {
-        return argv
-            .iter()
-            .skip(2)
-            .find(|a| !a.starts_with('-'))
-            .cloned()
-            .unwrap_or_default();
+    let flags = if p == "podman" {
+        PODMAN_VALUE_FLAGS
+    } else {
+        DOCKER_VALUE_FLAGS
+    };
+    let Some(sub) = first_command(argv, flags) else {
+        return String::new();
+    };
+    if sub != "compose" {
+        return sub.to_string();
     }
-    first_positional(argv).unwrap_or("").to_string()
+    let Some(compose_at) = command_index(argv, flags) else {
+        return String::new();
+    };
+    first_command(&argv[compose_at..], COMPOSE_VALUE_FLAGS)
+        .unwrap_or("")
+        .to_string()
+}
+
+fn command_index(argv: &[String], value_flags: &[&str]) -> Option<usize> {
+    let mut i = 1;
+    while i < argv.len() {
+        let p = argv[i].as_str();
+        if p == "--" {
+            return (i + 1 < argv.len()).then_some(i + 1);
+        }
+        if p.starts_with('-') && p != "-" {
+            if p.contains('=') {
+                i += 1;
+                continue;
+            }
+            if value_flags.iter().any(|flag| *flag == p) {
+                i += 2;
+                continue;
+            }
+            if !p.starts_with("--") && p.len() > 2 {
+                let short = &p[..2];
+                if value_flags.iter().any(|flag| *flag == short) {
+                    i += 1;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        return Some(i);
+    }
+    None
 }
 
 fn compact_docker_table(raw: &str, ctx: &Context) -> String {

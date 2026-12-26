@@ -3,6 +3,7 @@ mod codex_auth;
 mod dump;
 mod envelope;
 mod exec_js;
+mod json_rewrite;
 mod proxy;
 mod session;
 
@@ -14,7 +15,7 @@ pub use codex_auth::{is_codex_subscription_upstream, CodexAuthSource};
 pub use envelope::split_codex_envelope;
 pub use proxy::*;
 #[allow(unused_imports)]
-pub use session::turn_index;
+pub use session::{request_cwd, turn_index};
 
 #[cfg(test)]
 mod tests;

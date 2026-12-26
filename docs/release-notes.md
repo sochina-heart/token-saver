@@ -1,8 +1,25 @@
-# token-saver 2026.12.26.00.05.32
+# token-saver 版本说明
+
+当前仓库 `VERSION` 为 `2026.12.26.00.05.32`。下面先写尚未发版、但已经在当前代码中的内容，再保留该版本的发布记录。
+
+## 尚未发版
+
+- 新增 `token-saver gain` 和短别名 `tks`，从 `~/.cache/token-saver/proxy.jsonl` 汇总节省量、命令比例和历史，支持按日/周/月、项目范围、配额估算、分组归因、JSON/CSV 输出与 `--reset` 清空记录。token 数按字节数除以 4 估算。发行包同时附带 `tks` 快捷方式。
+- `gain --project` 只统计当前项目目录；没有 `cwd` 的旧记录不会进入项目范围，并会说明原因。
+- 新请求会记录 `cwd`，供 `--project` 过滤。
+- 压缩工具输出后只替换对应的 `output` / `content` 字段，其余 JSON 字节保持原样。
+- 请求体上限改为 `32MB`。
+- 级别 3/4 的未匹配清理只作用于 Bash 日志；抽不出命令的 `exec`、普通 MCP 业务结果和文件正文保持透传。
+- 补齐 P1 命令压缩，并让 `cargo`、`go`、`gh`、`kubectl`、`docker`、JS 包管理器等带取值全局参数的写法仍能匹配。
+- `git show HEAD:path` 这类 blob 内容保持原文；只有 unified diff 才按 diff 规则压缩。
+- `playwright` 只匹配 `test`；`curl -S` 仍去掉响应头；`gh` / `glab` 的 `--json` 输出保持透传。
+- `git status -sb` / `-bs` 这类短格式保持原文；`pytest -x`、`gradle test -x` 不再被当成诊断开关而整段透传。
+- `git status -z`、`-v` / `--verbose` 保持原文；级别 4 也不再截断短格式状态列表。`--ignored` 不再把忽略文件写成未跟踪或未暂存，`--show-stash` 会留下 stash 提示。
+- `git diff` / `git show` / `git log` 的 `--numstat`、`--shortstat`、`--summary`、`--raw`、`--dirstat` 以及 `--stat` / `--name-only` / `--name-status` 文件列表保持原文；级别 4 不再截掉中间文件名。`git log --stat` 不再按 unified diff 截断长统计。
+
+## 2026.12.26.00.05.32
 
 面向 Codex CLI 的本地压缩代理。
-
-## 本版内容
 
 - 新增 `echo ---` / `echo ===` 分隔的复合命令分段压缩：按分隔线切开输出，对每段分别匹配现有压缩器并原样拼回分隔线；标记缺失/错位或不安全 shell 形式整段透传，单段异常或膨胀回退原文。
 - 压缩级别 `0` 到 `4`，默认 `2`。CLI `--level` 覆盖配置文件。
@@ -14,7 +31,7 @@
 
 发行版本号取仓库根目录 `VERSION`，格式为 `YYYY.MM.DD.HH.MM.SS`。
 
-推送该格式的标签后，GitHub Actions 会自动构建并发布 Linux x86_64 和 Windows x86_64 安装包。
+推送该格式的标签后，GitHub Actions 会自动构建并发布 Linux x86_64 和 Windows x86_64 安装包。普通提交到 `main` 只跑测试，不会改 `VERSION`，也不会触发发行构建。
 
 ---
 

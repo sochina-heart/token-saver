@@ -1,8 +1,10 @@
 use super::filter::{
     diagnostic_requested, group_diagnostics, is_error_line, join_lines, prepare_log,
 };
-use super::match_cmd::{bash_argv, first_positional, program_name};
+use super::match_cmd::{bash_argv, first_command, program_name};
 use super::{Compactor, Context, ToolInput};
+
+const GO_VALUE_FLAGS: &[&str] = &["-C"];
 
 pub struct GoCompactor;
 
@@ -16,7 +18,7 @@ impl Compactor for GoCompactor {
             return false;
         };
         program_name(argv.first().map(|s| s.as_str()).unwrap_or("")) == "go"
-            && matches!(first_positional(&argv), Some("test" | "build"))
+            && matches!(first_command(&argv, GO_VALUE_FLAGS), Some("test" | "build"))
     }
 
     fn compact(&self, raw: &str, ctx: &Context) -> std::result::Result<String, String> {
@@ -24,7 +26,7 @@ impl Compactor for GoCompactor {
         if diagnostic_requested(&argv) {
             return Ok(raw.to_string());
         }
-        if first_positional(&argv) == Some("build") {
+        if first_command(&argv, GO_VALUE_FLAGS) == Some("build") {
             return Ok(group_diagnostics(raw, ctx, 8, 20));
         }
         let prepared = prepare_log(raw);

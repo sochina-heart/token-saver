@@ -1,8 +1,18 @@
 use super::filter::{
     diagnostic_requested, group_diagnostics, is_error_line, join_lines, prepare_log,
 };
-use super::match_cmd::{bash_argv, first_positional, program_name};
+use super::match_cmd::{bash_argv, first_command, program_name};
 use super::{Compactor, Context, ToolInput};
+
+const CARGO_VALUE_FLAGS: &[&str] = &[
+    "--config",
+    "--manifest-path",
+    "--lockfile-path",
+    "--target-dir",
+    "--color",
+    "-Z",
+    "-C",
+];
 
 pub struct CargoCompactor;
 
@@ -36,15 +46,20 @@ impl Compactor for CargoCompactor {
     }
 }
 
-fn cargo_subcommand(argv: &[String]) -> Option<String> {
-    let mut i = 1;
-    if argv.get(1).map(|s| s.starts_with('+')).unwrap_or(false) {
-        i = 2;
-    }
-    argv.get(i)
-        .filter(|s| !s.starts_with('-'))
-        .cloned()
-        .or_else(|| first_positional(argv).map(|s| s.to_string()))
+pub(crate) fn cargo_subcommand(argv: &[String]) -> Option<String> {
+    let owned;
+    let view: &[String] = if argv.get(1).is_some_and(|s| s.starts_with('+')) {
+        let mut stripped = Vec::with_capacity(argv.len().saturating_sub(1));
+        if let Some(prog) = argv.first() {
+            stripped.push(prog.clone());
+        }
+        stripped.extend(argv.iter().skip(2).cloned());
+        owned = stripped;
+        &owned
+    } else {
+        argv
+    };
+    first_command(view, CARGO_VALUE_FLAGS).map(str::to_string)
 }
 
 fn compact_cargo_test(raw: &str, ctx: &Context) -> String {

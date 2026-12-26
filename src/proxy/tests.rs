@@ -1,10 +1,11 @@
+use super::json_rewrite::{rewrite_tool_outputs, OutputKind, OutputPatch};
 use super::proxy::*;
 use super::{
     is_codex_subscription_upstream, split_codex_envelope, turn_index, BashReadRange,
     CodexAuthSource,
 };
 use axum::body::Body;
-use axum::extract::Request as AxumRequest;
+use axum::extract::{Request as AxumRequest, State};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, StatusCode};
 use axum::response::Response;
 use axum::Router;
@@ -26,6 +27,39 @@ fn new_test_proxy(upstream: &str) -> Proxy {
     });
     p.codex_auth = None;
     p
+}
+
+fn new_test_proxy_at_level(upstream: &str, level: i64) -> Proxy {
+    let mut p = Proxy::new(Config {
+        upstream: upstream.to_string(),
+        verbose: false,
+        logger: Arc::new(Logger::in_memory()),
+        registry: Arc::new(
+            Registry::default_registry()
+                .with_level(crate::compact::CompressionLevel::parse_i64(level).unwrap()),
+        ),
+        dump_dir: String::new(),
+    });
+    p.codex_auth = None;
+    p
+}
+
+fn compact_expected(p: &Proxy, tool_name: &str, input: Value, raw: &str) -> String {
+    let map = input.as_object().unwrap().clone();
+    p.cfg.registry.compact(tool_name, &map, raw).output
+}
+
+fn messy_passthrough_output() -> String {
+    let mut raw = String::new();
+    for i in 0..120 {
+        raw.push_str("\x1b[31mdup line\x1b[0m\n");
+        raw.push_str("dup line\ndup line\n");
+        if i == 60 {
+            raw.push_str("ERROR: middle failure\n");
+        }
+        raw.push_str(&format!("INFO repeated log line {}\n", i));
+    }
+    raw
 }
 
 fn headers_with(pairs: &[(&str, &str)]) -> HeaderMap {
@@ -774,6 +808,17 @@ fn telemetry_only_trailing_turn() {
     assert_eq!(compacted_count, 5);
 }
 
+async fn counted_echo(State(hits): State<Arc<AtomicUsize>>, req: AxumRequest) -> Response {
+    hits.fetch_add(1, Ordering::SeqCst);
+    let bytes = axum::body::to_bytes(req.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    Response::builder()
+        .header("content-type", "application/json")
+        .body(Body::from(bytes))
+        .unwrap()
+}
+
 async fn echo(req: AxumRequest) -> Response {
     let bytes = axum::body::to_bytes(req.into_body(), usize::MAX)
         .await
@@ -794,7 +839,7 @@ async fn handler_forwards_to_upstream() {
     });
 
     let p = new_test_proxy(&format!("http://{}", addr));
-    let raw_status = "On branch main\n\tmodified: file.go\n(use \"git add\" to stage)\n".repeat(5);
+    let raw_status = "On branch main\nYour branch is up to date with 'origin/main'.\n\nChanges not staged for commit:\n  (use \"git add\" to stage)\n\tmodified: file.go\n".repeat(5);
     let req_body = build_request_body(
         "tu_h1",
         "Bash",
@@ -1389,4 +1434,564 @@ fn code_mode_single_compound_command_compacts() {
     assert!(got.contains("---\n"), "{}", got);
     assert!(!got.contains("(use \"git add"), "{}", got);
     assert!(got.len() < raw.len());
+}
+#[test]
+fn request_entry_records_cwd() {
+    let p = new_test_proxy("https://example.com");
+    let body = serde_json::to_vec(&json!({
+        "model": "gpt-5.4",
+        "cwd": " /work/proj ",
+        "input": [{"type": "message", "role": "user", "content": [{"type": "input_text", "text": "hi"}]}]
+    }))
+    .unwrap();
+    let (_, entry) = p.process_request(&body, "POST", "/v1/responses", "application/json");
+    assert_eq!(entry.unwrap().cwd, "/work/proj");
+
+    let body = serde_json::to_vec(&json!({
+        "model": "gpt-5.4",
+        "input": [{"type": "message", "role": "user", "content": "run in <cwd> /repo/sub </cwd>"}]
+    }))
+    .unwrap();
+    let (_, entry) = p.process_request(&body, "POST", "/v1/responses", "application/json");
+    assert_eq!(entry.unwrap().cwd, "/repo/sub");
+
+    let body = serde_json::to_vec(&json!({
+        "model": "gpt-5.4",
+        "input": [{"type": "message", "role": "user", "content": "no cwd"}]
+    }))
+    .unwrap();
+    let (_, entry) = p.process_request(&body, "POST", "/v1/responses", "application/json");
+    assert_eq!(entry.unwrap().cwd, "");
+}
+
+#[test]
+fn rewrite_responses_string_output_preserves_surrounding_bytes() {
+    let p = new_test_proxy("https://example.com");
+    let raw_status = git_status_output();
+    let expected = compact_expected(&p, "Bash", json!({"command": "git status"}), &raw_status);
+    assert_ne!(expected, raw_status);
+
+    let old_token = serde_json::to_string(&raw_status).unwrap();
+    let new_token = serde_json::to_string(&expected).unwrap();
+    let raw_body = [
+        "{\n  \"z_extra\": [1, 2, 3],\n  \"model\": \"gpt-5.4\",\n  \"input\": [\n    {\"type\": \"message\", \"role\": \"user\", \"content\": \"hi\"},\n    {\"type\": \"function_call\", \"call_id\": \"call_1\", \"name\": \"exec_command\", \"arguments\": \"{\\\"cmd\\\":\\\"git status\\\"}\"},\n    {\"type\": \"function_call_output\", \"call_id\": \"call_1\", \"output\": ",
+        old_token.as_str(),
+        ", \"after_field\": \"keep-me\"}\n  ],\n  \"stream\": false\n}\n",
+    ]
+    .concat();
+    let (new_body, entry) = p.process_request(
+        raw_body.as_bytes(),
+        "POST",
+        "/v1/responses",
+        "application/json",
+    );
+    assert!(entry.is_some());
+    assert_eq!(
+        String::from_utf8(new_body).unwrap(),
+        raw_body.replacen(&old_token, &new_token, 1)
+    );
+}
+
+#[test]
+fn rewrite_responses_custom_tool_array_output_preserves_bytes() {
+    let p = new_test_proxy("https://example.com");
+    let raw_status = git_status_output();
+    let expected = compact_expected(&p, "Bash", json!({"command": "git status"}), &raw_status);
+    let old_token = serde_json::to_string(&raw_status).unwrap();
+    let new_token = serde_json::to_string(&expected).unwrap();
+    let raw_body = [
+        "{\"model\":\"gpt-5.4\",\"pad\":\"keep\",\"input\":[",
+        "{\"type\":\"custom_tool_call\",\"call_id\":\"call_2\",\"name\":\"exec_command\",\"input\":\"git status\"},",
+        "{\"type\":\"custom_tool_call_output\",\"call_id\":\"call_2\",\"output\":[",
+        "{\"type\":\"input_text\",\"text\":",
+        old_token.as_str(),
+        ",\"extra\":\"keep\"}]}],\"tail\":7}",
+    ]
+    .concat();
+    let (new_body, _) = p.process_request(
+        raw_body.as_bytes(),
+        "POST",
+        "/v1/responses",
+        "application/json",
+    );
+    assert_eq!(
+        String::from_utf8(new_body).unwrap(),
+        raw_body.replacen(&old_token, &new_token, 1)
+    );
+}
+
+#[test]
+fn rewrite_responses_multi_part_array_only_replaces_text_spans() {
+    let p = new_test_proxy("https://example.com");
+    let raw_first = git_status_output();
+    let combined_raw = format!("{}\nsecond text\nthird text", raw_first);
+    let first_compacted =
+        compact_expected(&p, "Bash", json!({"command": "git status"}), &combined_raw);
+    let first_old = serde_json::to_string(&raw_first).unwrap();
+    let first_new = serde_json::to_string(&first_compacted).unwrap();
+    let second_old = serde_json::to_string("second text").unwrap();
+    let third_old = serde_json::to_string("third text").unwrap();
+    let image_url = "data:image/png;base64,AAAA";
+    let raw_body = [
+        "{\"model\":\"gpt-5.4\",\"input\":[",
+        "{\"type\":\"custom_tool_call\",\"call_id\":\"call_3\",\"name\":\"exec_command\",\"input\":\"git status\"},",
+        "{\"type\":\"custom_tool_call_output\",\"call_id\":\"call_3\",\"output\":[",
+        "{\"type\":\"input_text\",\"text\":",
+        first_old.as_str(),
+        ",\"annotations\":[{\"url\":\"https://example.com\"}]},",
+        "{\"type\":\"input_image\",\"image_url\":\"",
+        image_url,
+        "\",\"detail\":\"high\"},",
+        "{\"type\":\"input_text\",\"text\":",
+        second_old.as_str(),
+        ",\"note\":\"keep-note\"},",
+        "{\"type\":\"input_text\",\"text\":",
+        third_old.as_str(),
+        "}]}],\"end\":\"keep\"}",
+    ]
+    .concat();
+    let (new_body, _) = p.process_request(
+        raw_body.as_bytes(),
+        "POST",
+        "/v1/responses",
+        "application/json",
+    );
+    let expected = raw_body
+        .replacen(&first_old, &first_new, 1)
+        .replacen(&second_old, "\"\"", 1)
+        .replacen(&third_old, "\"\"", 1);
+    assert_eq!(String::from_utf8(new_body).unwrap(), expected);
+
+    let out: Value = serde_json::from_str(&expected).unwrap();
+    let parts = out["input"][1]["output"].as_array().unwrap();
+    assert_eq!(parts.len(), 4);
+    assert_eq!(parts[0]["text"], first_compacted);
+    assert_eq!(parts[0]["annotations"][0]["url"], "https://example.com");
+    assert_eq!(parts[1]["type"], "input_image");
+    assert_eq!(parts[1]["image_url"], image_url);
+    assert_eq!(parts[1]["detail"], "high");
+    assert_eq!(parts[2]["text"], "");
+    assert_eq!(parts[2]["note"], "keep-note");
+    assert_eq!(parts[3]["text"], "");
+}
+
+#[test]
+fn rewrite_anthropic_tool_result_string_and_array_bytes() {
+    let p = new_test_proxy("https://example.com");
+    let raw_status = git_status_output();
+    let expected = compact_expected(&p, "Bash", json!({"command": "git status"}), &raw_status);
+    let old_token = serde_json::to_string(&raw_status).unwrap();
+    let new_token = serde_json::to_string(&expected).unwrap();
+
+    let string_body = [
+        "{\n  \"max_tokens\": 1024,\n  \"model\": \"claude-opus-4-5\",\n  \"messages\": [\n    ",
+        "{\"role\": \"assistant\", \"content\": [{\"type\": \"tool_use\", \"id\": \"tu_1\", \"name\": \"Bash\", \"input\": {\"command\": \"git status\"}}], \"assistant_extra\": \"keep\"},\n    ",
+        "{\"role\": \"user\", \"content\": [{\"type\": \"tool_result\", \"tool_use_id\": \"tu_1\", \"is_error\": false, \"content\": ",
+        old_token.as_str(),
+        ", \"cache_control\": {\"type\": \"ephemeral\"}}], \"user_extra\": [1, 2]}\n  ],\n  \"temperature\": 0.2\n}\n",
+    ]
+    .concat();
+    let (new_body, _) = p.process_request(
+        string_body.as_bytes(),
+        "POST",
+        "/v1/messages",
+        "application/json",
+    );
+    let expected_string_body = string_body.replacen(&old_token, &new_token, 1);
+    assert_eq!(String::from_utf8(new_body).unwrap(), expected_string_body);
+    let out: Value = serde_json::from_str(&expected_string_body).unwrap();
+    assert_eq!(out["messages"][1]["content"][0]["content"], expected);
+    assert_eq!(out["messages"][1]["content"][0]["tool_use_id"], "tu_1");
+    assert_eq!(out["messages"][1]["content"][0]["is_error"], false);
+    assert_eq!(out["messages"][0]["assistant_extra"], "keep");
+    assert_eq!(out["messages"][1]["user_extra"], json!([1, 2]));
+
+    let array_body = [
+        "{\"model\":\"claude-opus-4-5\",\"messages\":[",
+        "{\"role\":\"assistant\",\"content\":[{\"type\":\"tool_use\",\"id\":\"tu_2\",\"name\":\"Bash\",\"input\":{\"command\":\"git status\"}}]},",
+        "{\"role\":\"user\",\"content\":[{\"type\":\"tool_result\",\"tool_use_id\":\"tu_2\",\"is_error\":false,\"metadata\":{\"k\":\"v\"},\"content\":[",
+        "{\"type\":\"text\",\"text\":",
+        old_token.as_str(),
+        ",\"cache_control\":{\"type\":\"ephemeral\"}}]}]}],\"tail\":\"keep\"}",
+    ]
+    .concat();
+    let (new_body, _) = p.process_request(
+        array_body.as_bytes(),
+        "POST",
+        "/v1/messages",
+        "application/json",
+    );
+    let expected_array_body = array_body.replacen(&old_token, &new_token, 1);
+    assert_eq!(String::from_utf8(new_body).unwrap(), expected_array_body);
+    let out: Value = serde_json::from_str(&expected_array_body).unwrap();
+    let block = &out["messages"][1]["content"][0];
+    assert_eq!(block["content"][0]["type"], "text");
+    assert_eq!(block["content"][0]["text"], expected);
+    assert_eq!(block["content"][0]["cache_control"]["type"], "ephemeral");
+    assert_eq!(block["metadata"]["k"], "v");
+    assert_eq!(block["tool_use_id"], "tu_2");
+}
+
+#[test]
+fn rewrite_multiple_tool_results_keeps_positions_and_unchanged_output() {
+    let p = new_test_proxy("https://example.com");
+    let raw_status = git_status_output();
+    let raw_diff = concat!(
+        "diff --git a/x b/x\n",
+        "index 1111111..2222222 100644\n",
+        "--- a/x\n",
+        "+++ b/x\n",
+        "@@ -1 +1 @@\n",
+        "-old\n",
+        "+new\n",
+    );
+    let raw_unchanged = "hi\n";
+    let status_compacted =
+        compact_expected(&p, "Bash", json!({"command": "git status"}), &raw_status);
+    let diff_compacted = compact_expected(&p, "Bash", json!({"command": "git diff"}), raw_diff);
+    assert_ne!(status_compacted, raw_status);
+    assert_ne!(diff_compacted, raw_diff);
+
+    let status_old = serde_json::to_string(&raw_status).unwrap();
+    let status_new = serde_json::to_string(&status_compacted).unwrap();
+    let diff_old = serde_json::to_string(raw_diff).unwrap();
+    let diff_new = serde_json::to_string(&diff_compacted).unwrap();
+    let unchanged_token = serde_json::to_string(raw_unchanged).unwrap();
+
+    let raw_body = [
+        "{\"model\":\"claude-opus-4-5\",\"messages\":[",
+        "{\"role\":\"assistant\",\"content\":[",
+        "{\"type\":\"tool_use\",\"id\":\"tu_a\",\"name\":\"Bash\",\"input\":{\"command\":\"git status\"}},",
+        "{\"type\":\"tool_use\",\"id\":\"tu_b\",\"name\":\"Bash\",\"input\":{\"command\":\"git diff\"}},",
+        "{\"type\":\"tool_use\",\"id\":\"tu_c\",\"name\":\"Bash\",\"input\":{\"command\":\"echo hi\"}}",
+        "]},",
+        "{\"role\":\"user\",\"content\":[",
+        "{\"type\":\"tool_result\",\"tool_use_id\":\"tu_b\",\"content\":",
+        diff_old.as_str(),
+        "},",
+        "{\"type\":\"tool_result\",\"tool_use_id\":\"tu_c\",\"content\":",
+        unchanged_token.as_str(),
+        "},",
+        "{\"type\":\"tool_result\",\"tool_use_id\":\"tu_a\",\"content\":",
+        status_old.as_str(),
+        "}",
+        "]}],\"tail\":\"keep\"}",
+    ]
+    .concat();
+    let (new_body, entry) = p.process_request(
+        raw_body.as_bytes(),
+        "POST",
+        "/v1/messages",
+        "application/json",
+    );
+    let expected_body =
+        raw_body
+            .replacen(&diff_old, &diff_new, 1)
+            .replacen(&status_old, &status_new, 1);
+    assert_eq!(String::from_utf8(new_body).unwrap(), expected_body);
+    let out: Value = serde_json::from_str(&expected_body).unwrap();
+    let content = out["messages"][1]["content"].as_array().unwrap();
+    assert_eq!(content[0]["content"], diff_compacted);
+    assert_eq!(content[1]["content"], raw_unchanged);
+    assert_eq!(content[2]["content"], status_compacted);
+    let entry = entry.expect("entry");
+    let names: Vec<&str> = entry
+        .tool_results
+        .iter()
+        .map(|tr| tr.compactor.as_str())
+        .collect();
+    assert_eq!(names, vec!["git_diff", "passthrough", "git_status"]);
+}
+
+#[test]
+fn rewrite_escapes_special_characters_in_compacted_text() {
+    let p = new_test_proxy("https://example.com");
+    let mut raw = String::new();
+    for i in 0..25 {
+        raw.push_str(&format!(
+            "abc{:05} feat: \"quoted\" \\ slash 中文 {}\n",
+            i, i
+        ));
+    }
+    let expected = compact_expected(&p, "Bash", json!({"command": "git log --oneline"}), &raw);
+    assert!(expected.contains('"'), "{}", expected);
+    assert!(expected.contains('\\'), "{}", expected);
+    assert!(expected.contains('中'), "{}", expected);
+    assert!(expected.contains('\n'), "{}", expected);
+
+    let responses_body = build_responses_request_body(
+        "call_enc",
+        "function_call",
+        "exec_command",
+        r#"{"cmd":"git log --oneline"}"#,
+        &raw,
+    );
+    let (new_responses, _) =
+        p.process_request(&responses_body, "POST", "/v1/responses", "application/json");
+    let parsed: Value = serde_json::from_slice(&new_responses).unwrap();
+    assert_eq!(parsed["input"][1]["output"], expected);
+
+    let anthropic_body = build_request_body(
+        "tu_enc",
+        "Bash",
+        json!({"command": "git log --oneline"}),
+        &raw,
+    );
+    let (new_anthropic, _) =
+        p.process_request(&anthropic_body, "POST", "/v1/messages", "application/json");
+    let parsed: Value = serde_json::from_slice(&new_anthropic).unwrap();
+    assert_eq!(parsed["messages"][1]["content"][0]["content"], expected);
+}
+
+#[test]
+fn non_string_tool_outputs_are_not_rewritten_or_recorded() {
+    let p = new_test_proxy("https://example.com");
+    for output in [json!({"stdout": "hello"}), json!(42)] {
+        let body = json!({
+            "model": "gpt-5.4",
+            "input": [
+                {"type": "function_call", "call_id": "call_x", "name": "exec_command", "arguments": "{\"cmd\":\"git status\"}"},
+                {"type": "function_call_output", "call_id": "call_x", "output": output}
+            ]
+        });
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let (out, entry) = p.process_request(&bytes, "POST", "/v1/responses", "application/json");
+        assert_eq!(out, bytes);
+        let parsed: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(parsed["input"][1]["output"], output);
+        let entry = entry.expect("entry");
+        assert!(entry.tool_results.is_empty());
+    }
+
+    for content in [json!({"text": "hello"}), json!(123)] {
+        let body = json!({
+            "model": "claude-opus-4-5",
+            "messages": [
+                {"role": "assistant", "content": [
+                    {"type": "tool_use", "id": "tu_x", "name": "Bash", "input": {"command": "git status"}}
+                ]},
+                {"role": "user", "content": [
+                    {"type": "tool_result", "tool_use_id": "tu_x", "content": content}
+                ]}
+            ]
+        });
+        let bytes = serde_json::to_vec(&body).unwrap();
+        let (out, entry) = p.process_request(&bytes, "POST", "/v1/messages", "application/json");
+        assert_eq!(out, bytes);
+        let parsed: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(parsed["messages"][1]["content"][0]["content"], content);
+        let entry = entry.expect("entry");
+        assert!(entry.tool_results.is_empty());
+    }
+}
+
+#[test]
+fn rewrite_tool_outputs_returns_none_for_unapplicable_inputs() {
+    let original =
+        br#"{"input":[{"type":"function_call_output","call_id":"call_1","output":"old"}]}"#;
+    let valid = OutputPatch {
+        id: "call_1".to_string(),
+        kind: OutputKind::Responses,
+        new_text: "new".to_string(),
+    };
+    let missing = OutputPatch {
+        id: "missing".to_string(),
+        kind: OutputKind::Responses,
+        new_text: "new".to_string(),
+    };
+    assert!(rewrite_tool_outputs(original, &[missing.clone()]).is_none());
+    assert!(rewrite_tool_outputs(original, &[valid.clone(), missing]).is_none());
+
+    let object_output =
+        br#"{"input":[{"type":"function_call_output","call_id":"call_1","output":{"a":1}}]}"#;
+    assert!(rewrite_tool_outputs(object_output, &[valid.clone()]).is_none());
+
+    let non_string_text =
+        br#"{"input":[{"type":"function_call_output","call_id":"call_1","output":[{"type":"input_text","text":5}]}]}"#;
+    assert!(rewrite_tool_outputs(non_string_text, &[valid.clone()]).is_none());
+
+    let mut invalid_utf8 = original.to_vec();
+    let pos = invalid_utf8.windows(3).position(|w| w == b"old").unwrap();
+    invalid_utf8[pos] = 0xff;
+    assert!(rewrite_tool_outputs(&invalid_utf8, &[valid.clone()]).is_none());
+
+    let anthropic_bad = br#"{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_1","content":7}]}]}"#;
+    let anthropic_patch = OutputPatch {
+        id: "tu_1".to_string(),
+        kind: OutputKind::Anthropic,
+        new_text: "new".to_string(),
+    };
+    assert!(rewrite_tool_outputs(anthropic_bad, &[anthropic_patch]).is_none());
+    assert_eq!(
+        rewrite_tool_outputs(original, &[]).unwrap(),
+        original.to_vec()
+    );
+}
+
+#[test]
+fn unchanged_tool_outputs_return_original_request_bytes() {
+    let p = new_test_proxy("https://example.com");
+    let args_token = serde_json::to_string(r#"{"cmd":"echo hi"}"#).unwrap();
+    let out_token = serde_json::to_string("hi\n").unwrap();
+    let responses_body = [
+        "{\n  \"stream\": false,\n  \"model\": \"gpt-5.4\",\n  \"input\": [\n",
+        "    {\"type\": \"function_call\", \"name\": \"exec_command\", \"call_id\": \"call_1\", \"arguments\": ",
+        args_token.as_str(),
+        "},\n    {\"type\": \"function_call_output\", \"call_id\": \"call_1\", \"output\": ",
+        out_token.as_str(),
+        "}\n  ]\n}\n",
+    ]
+    .concat()
+    .into_bytes();
+    let (out, entry) =
+        p.process_request(&responses_body, "POST", "/v1/responses", "application/json");
+    assert_eq!(out, responses_body);
+    assert_eq!(entry.unwrap().tool_results[0].compactor, "passthrough");
+
+    let anthropic_body = [
+        "{\n  \"temperature\": 0.2,\n  \"model\": \"claude-opus-4-5\",\n  \"messages\": [\n",
+        "    {\"role\": \"assistant\", \"content\": [{\"type\": \"tool_use\", \"id\": \"tu_n\", \"name\": \"Bash\", \"input\": {\"command\": \"echo hi\"}}]},\n",
+        "    {\"role\": \"user\", \"content\": [{\"type\": \"tool_result\", \"tool_use_id\": \"tu_n\", \"content\": ",
+        out_token.as_str(),
+        "}]}\n  ]\n}\n",
+    ]
+    .concat()
+    .into_bytes();
+    let (out, entry) =
+        p.process_request(&anthropic_body, "POST", "/v1/messages", "application/json");
+    assert_eq!(out, anthropic_body);
+    assert_eq!(entry.unwrap().tool_results[0].compactor, "passthrough");
+}
+
+#[tokio::test]
+async fn oversized_request_body_returns_400_without_forwarding() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .fallback(counted_echo)
+        .with_state(hits.clone());
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let p = new_test_proxy(&format!("http://{}", addr));
+    let big_body = vec![b'a'; 32 * 1024 * 1024 + 1];
+    let req = AxumRequest::builder()
+        .method("POST")
+        .uri("/v1/messages")
+        .header("content-type", "application/json")
+        .header("x-api-key", "sk-ant-test")
+        .body(Body::from(big_body))
+        .unwrap();
+    let resp = p.handle_request(req).await;
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let text = String::from_utf8(bytes.to_vec()).unwrap();
+    assert!(
+        text.contains("failed to read request body"),
+        "response {}",
+        text
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn level_four_unresolved_code_mode_output_stays_raw() {
+    let p = new_test_proxy_at_level("https://example.com", 4);
+    let raw = messy_passthrough_output();
+    let cases = [
+        concat!(
+            "const a = await tools.exec_command({\"cmd\":\"git status\"});\n",
+            "const b = await tools.exec_command({\"cmd\":\"mvn test\"});"
+        ),
+        concat!(
+            "const a = tools.mcp__opsmaxx__execute_command({\"command\":\"systemctl status app\"});\n",
+            "const b = tools.mcp__opsmaxx__execute_command({\"command\":\"mvn test\"});\n",
+            "await Promise.all([a, b]);"
+        ),
+        "const x = 1;",
+    ];
+    for js in cases {
+        let (body, entry) = code_mode_request(&p, js, &raw);
+        let entry = entry.expect("entry");
+        assert_eq!(entry.level, 4);
+        assert_eq!(entry.tool_results.len(), 1, "js {}", js);
+        assert_eq!(entry.tool_results[0].compactor, "passthrough", "js {}", js);
+        assert_eq!(responses_output_text(&body), raw, "js {}", js);
+    }
+}
+
+#[test]
+fn direct_exec_command_with_command_field_compacts() {
+    let p = new_test_proxy("https://example.com");
+    let raw_status = git_status_output();
+    let expected = compact_expected(&p, "Bash", json!({"command": "git status"}), &raw_status);
+    let body = build_responses_request_body(
+        "call_cmd",
+        "function_call",
+        "exec_command",
+        r#"{"command":"git status"}"#,
+        &raw_status,
+    );
+    let (new_body, entry) = p.process_request(&body, "POST", "/v1/responses", "application/json");
+    let entry = entry.expect("entry");
+    assert_eq!(entry.tool_results[0].tool_name, "Bash");
+    assert_eq!(entry.tool_results[0].compactor, "git_status");
+    let out: Value = serde_json::from_slice(&new_body).unwrap();
+    assert_eq!(out["input"][1]["output"], expected);
+}
+
+#[test]
+fn level_three_and_four_special_tools_stay_raw() {
+    let raw = messy_passthrough_output();
+    let tools = [
+        ("apply_patch", json!({"patch": "*** Begin Patch"})),
+        ("web_search", json!({"query": "rust"})),
+        ("mcp__memory__search", json!({"query": "deploy"})),
+    ];
+    for level in [3, 4] {
+        let p = new_test_proxy_at_level("https://example.com", level);
+        for (name, args) in &tools {
+            let (body, entry) = responses_request(
+                &p,
+                json!({
+                    "model": "gpt-5.4",
+                    "input": [
+                        {"type": "function_call", "call_id": "call_special", "name": name, "arguments": args.to_string()},
+                        {"type": "function_call_output", "call_id": "call_special", "output": raw}
+                    ]
+                }),
+            );
+            let entry = entry.expect("entry");
+            assert_eq!(entry.level as i64, level, "tool {}", name);
+            assert_eq!(entry.tool_results.len(), 1, "tool {}", name);
+            assert_eq!(
+                entry.tool_results[0].compactor, "passthrough",
+                "level {} tool {}",
+                level, name
+            );
+            assert_eq!(
+                responses_output_text(&body),
+                raw,
+                "level {} tool {}",
+                level,
+                name
+            );
+        }
+
+        let builtin_body = json!({
+            "model": "gpt-5.4",
+            "input": [
+                {"type": "web_search_call", "id": "ws_1", "status": "completed"},
+                {"type": "web_search_call_output", "id": "ws_1", "output": raw}
+            ]
+        });
+        let expected_bytes = serde_json::to_vec(&builtin_body).unwrap();
+        let (body, entry) = responses_request(&p, builtin_body);
+        assert_eq!(body, expected_bytes, "level {}", level);
+        assert!(entry.unwrap().tool_results.is_empty(), "level {}", level);
+    }
 }

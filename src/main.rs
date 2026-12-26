@@ -1,5 +1,6 @@
 mod compact;
 mod config;
+mod gain;
 mod proxy;
 mod telemetry;
 
@@ -27,16 +28,20 @@ const BUILD_DATE: &str = match option_env!("TOKEN_SAVER_BUILD_DATE") {
     None => "unknown",
 };
 
-const USAGE: &str = "token-saver — local compaction proxy for AI coding agents
+const USAGE: &str = "local compaction proxy for AI coding agents
 
 Usage:
-  token-saver [flags]              run the proxy in the foreground
-  token-saver env [flags]          print shell exports for agent base URLs
-  token-saver --version            print version
+  {name} [flags]              run the proxy in the foreground
+  {name} env [flags]          print shell exports for agent base URLs
+  {name} gain [flags]         show token savings summary and history
+  {name} --version            print version
 
 Examples:
-  token-saver --port 8081
-  eval \"$(token-saver env --port 8081)\"
+  {name} --port 8081
+  eval \"$({name} env --port 8081)\"
+  {name} gain
+
+Short alias: tks
 
 Flags:
 ";
@@ -52,6 +57,9 @@ async fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().map(|s| s.as_str()) == Some("env") {
         exit(run_env(&args[1..]));
+    }
+    if args.first().map(|s| s.as_str()) == Some("gain") {
+        exit(gain::run(&args[1..]));
     }
 
     let mut config_path: Option<String> = None;
@@ -412,7 +420,10 @@ fn run_env(args: &[String]) -> i32 {
 }
 
 fn env_usage() {
-    eprintln!("Usage: token-saver env [--host HOST] [--port PORT] [--config PATH]");
+    eprintln!(
+        "Usage: {} env [--host HOST] [--port PORT] [--config PATH]",
+        invoked_name()
+    );
     eprintln!("  -config string");
     eprintln!("        path to JSON config file");
     eprintln!("  -host string");
@@ -434,8 +445,23 @@ pub fn env_exports(host: &str, port: i64) -> String {
     )
 }
 
+pub fn invoked_name() -> String {
+    let raw = std::env::args()
+        .next()
+        .unwrap_or_else(|| "token-saver".to_string());
+    let stem = std::path::Path::new(&raw)
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("token-saver");
+    if stem.eq_ignore_ascii_case("tks") {
+        "tks".to_string()
+    } else {
+        "token-saver".to_string()
+    }
+}
+
 fn print_usage() {
-    eprint!("{}", USAGE);
+    eprint!("{}", USAGE.replace("{name}", &invoked_name()));
     eprintln!("  -config string");
     eprintln!("        path to JSON config file");
     eprintln!("  -dump-compacted string");

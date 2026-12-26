@@ -43,7 +43,7 @@ pub fn looks_like_coord(line: &str) -> bool {
 pub fn diagnostic_requested(argv: &[String]) -> bool {
     argv_has_flag(
         argv,
-        &["-X", "--debug", "-vv", "-vvv", "--verbose", "--trace", "-x"],
+        &["-X", "--debug", "-vv", "-vvv", "--verbose", "--trace"],
     ) || argv.windows(2).any(|w| w[0] == "-v" && w[1] == "-v")
 }
 

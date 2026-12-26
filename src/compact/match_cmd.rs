@@ -178,13 +178,21 @@ fn unwrap_launchers(mut parts: Vec<String>) -> Vec<String> {
             parts = parts[1..].to_vec();
             continue;
         }
-        if (prog == "python" || prog == "python3") && parts.len() >= 3 && parts[1] == "-m" {
+        if is_python_interpreter(&prog) && parts.len() >= 3 && parts[1] == "-m" {
             parts = parts[2..].to_vec();
             continue;
         }
-        if prog == "uv" && parts.len() >= 3 && parts[1] == "run" {
-            parts = parts[2..].to_vec();
-            continue;
+        if prog == "uv" {
+            if let Some(rest) = peel_uv_run(&parts) {
+                parts = rest;
+                continue;
+            }
+        }
+        if prog == "poetry" {
+            if let Some(rest) = peel_poetry_run(&parts) {
+                parts = rest;
+                continue;
+            }
         }
         if (prog == "npx" || prog == "bunx") && parts.len() > 1 {
             parts = skip_launcher_flags(&parts[1..]);
@@ -197,9 +205,142 @@ fn unwrap_launchers(mut parts: Vec<String>) -> Vec<String> {
             parts = skip_launcher_flags(&parts[2..]);
             continue;
         }
+        if is_php_interpreter(&prog) {
+            if let Some(rest) = peel_php_test_tool(&parts) {
+                parts = rest;
+                continue;
+            }
+        }
+        if prog == "timeout" || prog == "gtimeout" {
+            if let Some(rest) = peel_timeout(&parts) {
+                parts = rest;
+                continue;
+            }
+        }
+        if prog == "sudo" {
+            if let Some(rest) = peel_sudo(&parts) {
+                parts = rest;
+                continue;
+            }
+        }
+        if prog == "env" {
+            if let Some(rest) = peel_env(&parts) {
+                parts = rest;
+                continue;
+            }
+        }
         break;
     }
     parts
+}
+
+fn peel_timeout(parts: &[String]) -> Option<Vec<String>> {
+    let mut i = 1;
+    while i < parts.len() {
+        let p = parts[i].as_str();
+        if p == "--" {
+            i += 1;
+            break;
+        }
+        if p.starts_with('-') && p != "-" {
+            if p.contains('=') {
+                i += 1;
+                continue;
+            }
+            if matches!(p, "-k" | "--kill-after" | "-s" | "--signal") {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    // timeout DURATION COMMAND
+    if i >= parts.len() {
+        return None;
+    }
+    i += 1;
+    if i >= parts.len() {
+        return None;
+    }
+    Some(parts[i..].to_vec())
+}
+
+fn peel_sudo(parts: &[String]) -> Option<Vec<String>> {
+    const VALUE_FLAGS: &[&str] = &[
+        "-u",
+        "--user",
+        "-g",
+        "--group",
+        "-C",
+        "--close-from",
+        "-D",
+        "--chdir",
+        "-h",
+        "--host",
+        "-p",
+        "--prompt",
+        "-R",
+        "--chroot",
+        "-r",
+        "--role",
+        "-t",
+        "--type",
+        "-T",
+        "--command-timeout",
+        "-U",
+        "--other-user",
+    ];
+    peel_prefixed_command(parts, VALUE_FLAGS, false)
+}
+
+fn peel_env(parts: &[String]) -> Option<Vec<String>> {
+    const VALUE_FLAGS: &[&str] = &["-u", "--unset", "-C", "--chdir", "-S", "--split-string"];
+    peel_prefixed_command(parts, VALUE_FLAGS, true)
+}
+
+fn peel_prefixed_command(
+    parts: &[String],
+    value_flags: &[&str],
+    skip_assignments: bool,
+) -> Option<Vec<String>> {
+    let mut i = 1;
+    while i < parts.len() {
+        let p = parts[i].as_str();
+        if p == "--" {
+            i += 1;
+            break;
+        }
+        if skip_assignments && p.contains('=') && !p.starts_with('-') {
+            i += 1;
+            continue;
+        }
+        if p.starts_with('-') && p != "-" {
+            if p.contains('=') {
+                i += 1;
+                continue;
+            }
+            if value_flags.iter().any(|flag| *flag == p) {
+                i += 2;
+                continue;
+            }
+            if !p.starts_with("--") && p.len() > 2 {
+                let short = &p[..2];
+                if value_flags.iter().any(|flag| *flag == short) {
+                    i += 1;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    if i >= parts.len() {
+        return None;
+    }
+    Some(parts[i..].to_vec())
 }
 
 fn skip_launcher_flags(parts: &[String]) -> Vec<String> {
@@ -208,6 +349,208 @@ fn skip_launcher_flags(parts: &[String]) -> Vec<String> {
         i += 1;
     }
     parts[i..].to_vec()
+}
+
+fn is_python_interpreter(prog: &str) -> bool {
+    if prog == "python" || prog == "python3" {
+        return true;
+    }
+    prog.strip_prefix("python").is_some_and(|rest| {
+        !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '.')
+    })
+}
+
+const UV_GLOBAL_VALUE_FLAGS: &[&str] = &[
+    "--directory",
+    "--project",
+    "--cache-dir",
+    "--config-file",
+    "--python",
+    "--color",
+    "--allow-insecure-host",
+];
+const UV_RUN_VALUE_FLAGS: &[&str] = &[
+    "--extra",
+    "--no-extra",
+    "--group",
+    "--no-group",
+    "--only-group",
+    "--env-file",
+    "-w",
+    "--with",
+    "--with-editable",
+    "--with-requirements",
+    "--package",
+    "--python-platform",
+    "--index",
+    "--default-index",
+    "-i",
+    "--index-url",
+    "--extra-index-url",
+    "-f",
+    "--find-links",
+    "--index-strategy",
+    "--keyring-provider",
+    "-P",
+    "--upgrade-package",
+    "--resolution",
+    "--prerelease",
+    "--fork-strategy",
+    "--exclude-newer",
+    "--exclude-newer-package",
+    "--no-sources-package",
+    "--reinstall-package",
+    "--link-mode",
+    "-C",
+    "--config-setting",
+    "--config-settings-package",
+    "--no-build-isolation-package",
+    "--no-build-package",
+    "--no-binary-package",
+    "--cache-dir",
+    "--refresh-package",
+    "-p",
+    "--python",
+    "--directory",
+    "--project",
+    "--config-file",
+    "--color",
+    "--allow-insecure-host",
+];
+const POETRY_GLOBAL_VALUE_FLAGS: &[&str] = &["-C", "--directory"];
+
+fn peel_uv_run(parts: &[String]) -> Option<Vec<String>> {
+    let mut i = skip_flag_tokens(parts, 1, UV_GLOBAL_VALUE_FLAGS);
+    if parts.get(i).map(|s| s.as_str()) != Some("run") {
+        return None;
+    }
+    i += 1;
+    i = skip_uv_run_flags(parts, i);
+    if i >= parts.len() {
+        return None;
+    }
+    Some(parts[i..].to_vec())
+}
+
+fn peel_poetry_run(parts: &[String]) -> Option<Vec<String>> {
+    let mut i = skip_flag_tokens(parts, 1, POETRY_GLOBAL_VALUE_FLAGS);
+    if parts.get(i).map(|s| s.as_str()) != Some("run") {
+        return None;
+    }
+    i += 1;
+    i = skip_flag_tokens(parts, i, &[]);
+    if i >= parts.len() {
+        return None;
+    }
+    Some(parts[i..].to_vec())
+}
+
+fn skip_uv_run_flags(parts: &[String], mut i: usize) -> usize {
+    while i < parts.len() {
+        let p = parts[i].as_str();
+        if p == "--" {
+            return i + 1;
+        }
+        if p == "-m" || p == "--module" {
+            return i + 1;
+        }
+        if p.starts_with('-') && p != "-" {
+            i = skip_one_flag(parts, i, UV_RUN_VALUE_FLAGS);
+            continue;
+        }
+        break;
+    }
+    i
+}
+
+fn skip_flag_tokens(parts: &[String], mut i: usize, value_flags: &[&str]) -> usize {
+    while i < parts.len() {
+        let p = parts[i].as_str();
+        if p == "--" {
+            return i + 1;
+        }
+        if p.starts_with('-') && p != "-" {
+            i = skip_one_flag(parts, i, value_flags);
+            continue;
+        }
+        break;
+    }
+    i
+}
+
+fn skip_one_flag(parts: &[String], i: usize, value_flags: &[&str]) -> usize {
+    let p = parts[i].as_str();
+    if p.contains('=') {
+        return i + 1;
+    }
+    if value_flags.iter().any(|flag| *flag == p) {
+        return (i + 2).min(parts.len());
+    }
+    if !p.starts_with("--") && p.len() > 2 {
+        let short = &p[..2];
+        if value_flags.iter().any(|flag| *flag == short) {
+            return i + 1;
+        }
+    }
+    i + 1
+}
+
+/// True when the command argv contains one of the exact flags, including `--flag=value`.
+pub fn cmd_has_any_flag(cmd: &str, flags: &[&str]) -> bool {
+    let parts = invocation_argv(cmd).unwrap_or_else(|| shell_split(cmd));
+    parts.iter().any(|part| {
+        flags
+            .iter()
+            .any(|flag| part == flag || part.starts_with(&format!("{flag}=")))
+    })
+}
+
+fn is_php_interpreter(prog: &str) -> bool {
+    prog == "php"
+        || prog.strip_prefix("php").is_some_and(|rest| {
+            !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit() || c == '.')
+        })
+}
+
+fn peel_php_test_tool(parts: &[String]) -> Option<Vec<String>> {
+    let mut i = 1;
+    while i < parts.len() {
+        let p = parts[i].as_str();
+        if p == "--" {
+            i += 1;
+            break;
+        }
+        if p.starts_with('-') && p != "-" {
+            if php_runs_inline_code(p) {
+                return None;
+            }
+            if p.contains('=') || (p.starts_with("-d") && p.len() > 2) {
+                i += 1;
+                continue;
+            }
+            if p == "-f" {
+                let script = parts.get(i + 1)?;
+                return is_php_test_tool(script).then(|| parts[i + 1..].to_vec());
+            }
+            if matches!(p, "-c" | "-d") {
+                i += 2;
+                continue;
+            }
+            i += 1;
+            continue;
+        }
+        return is_php_test_tool(p).then(|| parts[i..].to_vec());
+    }
+    parts.get(i).filter(|p| is_php_test_tool(p))?;
+    Some(parts[i..].to_vec())
+}
+
+fn php_runs_inline_code(flag: &str) -> bool {
+    matches!(flag, "-r" | "-R" | "-B" | "-F" | "-E") || flag.starts_with("-r") && flag.len() > 2
+}
+
+fn is_php_test_tool(path: &str) -> bool {
+    matches!(program_name(path).as_str(), "phpunit" | "pest")
 }
 
 fn is_narrowing_stage(stage: &str) -> bool {
@@ -439,9 +782,38 @@ pub fn argv_has_flag(argv: &[String], flags: &[&str]) -> bool {
     argv.iter().any(|p| flags.iter().any(|f| p == f))
 }
 
-pub fn first_positional(argv: &[String]) -> Option<&str> {
-    argv.iter()
-        .skip(1)
-        .find(|p| !p.starts_with('-'))
-        .map(|s| s.as_str())
+/// First subcommand after global flags. `value_flags` lists flags that consume the next argument.
+pub fn first_command<'a>(argv: &'a [String], value_flags: &[&str]) -> Option<&'a str> {
+    let mut i = 1;
+    while i < argv.len() {
+        let p = argv[i].as_str();
+        if p == "--" {
+            return argv.get(i + 1).map(|s| s.as_str());
+        }
+        if p.starts_with('-') && p != "-" {
+            if p.contains('=') {
+                i += 1;
+                continue;
+            }
+            if flag_takes_value(p, value_flags) {
+                i += 2;
+                continue;
+            }
+            if !p.starts_with("--") && p.len() > 2 {
+                let short = &p[..2];
+                if value_flags.iter().any(|flag| *flag == short) {
+                    i += 1;
+                    continue;
+                }
+            }
+            i += 1;
+            continue;
+        }
+        return Some(p);
+    }
+    None
+}
+
+fn flag_takes_value(flag: &str, value_flags: &[&str]) -> bool {
+    value_flags.iter().any(|known| *known == flag)
 }

@@ -2,6 +2,7 @@ mod compact_cargo;
 mod compact_find;
 mod compact_git_branch;
 mod compact_git_diff;
+mod compact_git_listing;
 mod compact_git_log;
 mod compact_git_reflog;
 mod compact_git_show;
@@ -16,6 +17,7 @@ mod compact_lint;
 mod compact_ls;
 mod compact_make;
 mod compact_maven;
+mod compact_more;
 mod compact_ops;
 mod compact_pytest;
 mod compact_tree;
@@ -29,7 +31,7 @@ pub mod util;
 pub use compact_cargo::CargoCompactor;
 pub use compact_find::FindCompactor;
 pub use compact_git_branch::GitBranchCompactor;
-pub use compact_git_diff::GitDiffCompactor;
+pub use compact_git_diff::{compact_unified_diff, GitDiffCompactor};
 pub use compact_git_log::GitLogCompactor;
 pub use compact_git_reflog::GitReflogCompactor;
 pub use compact_git_show::GitShowCompactor;
@@ -44,6 +46,13 @@ pub use compact_lint::LintCompactor;
 pub use compact_ls::LsCompactor;
 pub use compact_make::MakeCompactor;
 pub use compact_maven::MavenCompactor;
+pub use compact_more::{
+    AstGrepCompactor, CargoTreeCompactor, CtestCompactor, CurlCompactor, DfCompactor,
+    DiffCompactor, DotnetCompactor, DuCompactor, GhCompactor, GlabCompactor, KubectlCompactor,
+    MixCompactor, NativeBuildCompactor, PhpTestCompactor, PlaywrightCompactor, PnpmListCompactor,
+    PrettierCompactor, PrismaCompactor, RspecCompactor, SbtCompactor, TasklistCompactor,
+    ToxCompactor, UnittestCompactor, WcCompactor, WgetCompactor,
+};
 pub use compact_ops::{
     DockerCompactor, JournalctlCompactor, LogTailCompactor, PsCompactor, SystemctlCompactor,
 };

@@ -1,6 +1,6 @@
 # Codex 命令覆盖需求
 
-本文只保留尚未完成的需求。P0 压缩器、前置匹配、压缩级别和 `echo ---` / `echo ===` 分隔的复合命令分段压缩已经实现。
+本文只保留尚未完成的需求。P0 / P1 命令压缩器、前置匹配、压缩级别，以及 `echo ---` / `echo ===` 分隔的复合命令分段压缩已经实现。
 
 ## 1. 范围约束
 
@@ -13,26 +13,14 @@
 
 ## 2. 待实现命令清单
 
-### 2.1 P1：第一期之后
+### 2.1 仍待观察的覆盖缺口
 
-- GitHub / GitLab：`gh pr view`、`gh pr checks`、`gh run list`、`gh issue view`、`glab mr`、`glab ci`
-- 端到端测试：`playwright test`
-- .NET：`dotnet build`、`dotnet test`、`dotnet restore`
-- 其它测试：`ctest`、`phpunit`、`pest`、`rspec`、`python -m unittest`、`tox`
-- Python 包装：`poetry install`、`poetry run pytest`
-- 集群：`kubectl get pods`、`kubectl logs`
-- 包清单：`pnpm list`、`pnpm outdated`、`cargo tree` 的过长输出
-- 系统清单：`df`、`du` 的过长输出
-- 网络响应：`curl`、`wget` 去掉响应头，正文保留；模型明显在看响应头时透传
-- 文本对比与检索：普通 `diff`、`ast-grep`、`wc`
-- 原生构建：`cmake --build`、`ninja`
-- 格式与迁移：`prettier`、`prisma`
-- Windows：`tasklist`
-- `sbt`、`mix compile`
+- code mode 一次 `exec` 里跑多条命令：输出无法可靠按命令切开，继续整段透传
+- 没有 `echo ---` / `echo ===` 分隔标记的复合命令：默认整段透传；级别 3/4 仍按未匹配 Bash 日志规则清理
 
 ### 2.2 P2：有明确项目需求再做
 
-RTK 还覆盖 `aws`、`gcloud`、`terraform`、`helm`、`ansible-playbook`、`dotnet` 以外的多种语言工具、`brew`、`nix search` 等。这些输出形态分散，误压缩代价高。没有对应项目的真实长日志之前，保持透传。
+RTK 还覆盖 `aws`、`gcloud`、`terraform`、`helm`、`ansible-playbook`、其它语言工具、`brew`、`nix search` 等。这些输出形态分散，误压缩代价高。没有对应项目的真实长日志之前，保持透传。
 
 ### 2.3 明确保持透传
 
@@ -42,9 +30,10 @@ RTK 还覆盖 `aws`、`gcloud`、`terraform`、`helm`、`ansible-playbook`、`do
 | 补丁 | `apply_patch` | 不是命令日志 |
 | 普通 MCP 业务结果 | 记忆检索、文件列表、能力查询 | 不是 shell 日志 |
 | 网页搜索 | `web.run` 一类结果 | 不做网页压缩 |
-| 机器可读短格式 | `git status --porcelain`、`pytest --collect-only -q` 若输出已短 | 再压收益低，且容易破坏可解析性 |
-| 诊断开关 | `mvn -X`、`cargo build -vv`、`pytest -vv` | 用户或模型在要完整诊断 |
-| 没有 `echo ---` / `echo ===` 分隔标记的复合命令 | `cmd1; cmd2; cmd3` | 无法可靠切分输出，误匹配会丢内容 |
+| 机器可读短格式 | `git status --porcelain` / `-s` / `-sb` / `-z`、`pytest --collect-only -q` 若输出已短 | 再压收益低，且容易破坏可解析性。级别 3/4 也不截断这类状态列表 |
+| git 文件列表和变更统计 | `git diff --stat` / `--numstat` / `--name-only`、`git log --numstat` / `--name-status`、`git show --stat` | 模型要看完整文件名和计数。级别 3/4 也不截断这类列表 |
+| 诊断开关 | `mvn -X`、`cargo build -vv`、`pytest -vv`、`git status -v` / `--verbose` | 用户或模型在要完整诊断或附带 diff |
+| 没有 `echo ---` / `echo ===` 分隔标记的复合命令 | `cmd1; cmd2; cmd3` | 无法可靠切分输出，误匹配会丢内容。级别 3/4 仍可按未匹配 Bash 日志做清理或截断 |
 | 抽不出命令的 MCP 远程调用 | 参数里没有远端 shell 命令 | 无法选择压缩器 |
 
 ## 3. 压缩行为的共同规则
@@ -63,7 +52,7 @@ RTK 还覆盖 `aws`、`gcloud`、`terraform`、`helm`、`ansible-playbook`、`do
 
 ## 4. 后续实施顺序
 
-- 按项目需要做 P1、P2。
+- 按项目需要做 P2。
 
 ## 5. 参考
 
@@ -71,7 +60,7 @@ RTK 还覆盖 `aws`、`gcloud`、`terraform`、`helm`、`ansible-playbook`、`do
 - 命令匹配：`src/compact/match_cmd.rs`
 - Codex 工具归一化：`src/proxy/proxy.rs` 中的 `normalize_responses_tool_use`
 - 复合命令分段压缩需求与实现记录：[docs/plans/2026-12-25-compound-command-compaction.md](plans/2026-12-25-compound-command-compaction.md)
-- RTK 命令覆盖说明：本机 RTK 源码树中的 `docs/guide/resources/what-rtk-covers.md`
+- RTK 命令覆盖说明：RTK 仓库中的 `docs/guide/resources/what-rtk-covers.md`
 
 ---
 

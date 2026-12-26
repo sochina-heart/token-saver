@@ -25,7 +25,7 @@ token-saver
 上游 API
 ```
 
-代理会处理请求中的历史 tool 输出：压缩后的内容仍随请求发送，但统计和调试记录只针对当轮新产生的工具结果。
+代理会处理请求中的历史 tool 输出：压缩后的内容仍随请求发送，但统计和调试记录只针对当轮新产生的工具结果。改写请求时只替换对应的工具输出字段，其余 JSON 字节保持原样。节省统计用 `token-saver gain` 或短别名 `tks gain` 查看。
 
 ## 快速开始
 
@@ -53,7 +53,11 @@ export OPENAI_BASE_URL=http://127.0.0.1:8081/v1
 eval "$(./target/release/token-saver env --port 8081)"
 ```
 
-然后照常运行 `codex`。
+然后照常运行 `codex`。查看节省统计可以用短别名：
+
+```bash
+tks gain
+```
 
 ## 文档
 
@@ -67,9 +71,9 @@ eval "$(./target/release/token-saver env --port 8081)"
 | [systemd 用户服务](docs/guides/systemd-user.md) | Linux 用户目录安装、systemd 单元与日常管理 |
 | [日志与调试](docs/guides/logging-debugging.md) | JSONL 记录、健康检查、调试转储 |
 | [开发](docs/guides/development.md) | 格式、测试与发布构建命令 |
-| [命令覆盖需求](docs/requirements-command-coverage.md) | 待实现的 P1/P2 命令与透传约束 |
-| [复合命令分段压缩需求](docs/plans/2026-12-25-compound-command-compaction.md) | 本次功能的背景、范围、验收与实现记录 |
-| [版本说明](docs/release-notes.md) | 当前版本内容与版本号规则 |
+| [命令覆盖需求](docs/requirements-command-coverage.md) | 尚未实现的 P2 命令与透传约束 |
+| [复合命令分段压缩需求](docs/plans/2026-12-25-compound-command-compaction.md) | 该功能的背景、范围、验收与实现记录 |
+| [版本说明](docs/release-notes.md) | 已发布版本、尚未发版的工作区内容与版本号规则 |
 
 ## 许可证
 

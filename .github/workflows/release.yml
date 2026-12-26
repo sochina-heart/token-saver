@@ -47,6 +47,7 @@ jobs:
           archive="token-saver_${ver}_${{ matrix.os_tag }}_${{ matrix.arch_tag }}.tar.gz"
           mkdir -p dist/pkg
           cp target/release/token-saver dist/pkg/token-saver
+          ln -s token-saver dist/pkg/tks
           cp LICENSE README.md dist/pkg/
           tar -czf "dist/${archive}" -C dist/pkg .
           rm -rf dist/pkg
@@ -60,6 +61,7 @@ jobs:
           $archive = "token-saver_${ver}_${{ matrix.os_tag }}_${{ matrix.arch_tag }}.zip"
           New-Item -ItemType Directory -Force dist/pkg | Out-Null
           Copy-Item target/release/token-saver.exe dist/pkg/token-saver.exe
+          Copy-Item target/release/token-saver.exe dist/pkg/tks.exe
           Copy-Item LICENSE, README.md dist/pkg/
           Compress-Archive -Path dist/pkg/* -DestinationPath "dist/$archive"
           Remove-Item -Recurse -Force dist/pkg

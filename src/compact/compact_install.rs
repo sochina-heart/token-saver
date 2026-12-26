@@ -1,6 +1,32 @@
 use super::filter::{is_error_line, join_lines, prepare_log};
-use super::match_cmd::{bash_argv, first_positional, program_name};
+use super::match_cmd::{bash_argv, first_command, program_name};
 use super::{Compactor, Context, ToolInput};
+
+const PIP_VALUE_FLAGS: &[&str] = &[
+    "--python",
+    "--log",
+    "--proxy",
+    "--retries",
+    "--timeout",
+    "--exists-action",
+    "--trusted-host",
+    "--cert",
+    "--client-cert",
+    "--cache-dir",
+    "--keyring-provider",
+    "--use-feature",
+    "--use-deprecated",
+];
+const UV_VALUE_FLAGS: &[&str] = &[
+    "--directory",
+    "--project",
+    "--cache-dir",
+    "--config-file",
+    "--python",
+    "--color",
+    "--allow-insecure-host",
+];
+const POETRY_VALUE_FLAGS: &[&str] = &["-C", "--directory"];
 
 pub struct PythonInstallCompactor;
 
@@ -47,11 +73,17 @@ impl Compactor for PythonInstallCompactor {
 fn is_python_install(argv: &[String]) -> bool {
     let p = program_name(argv.first().map(|s| s.as_str()).unwrap_or(""));
     if p == "pip" || p == "pip3" {
-        return first_positional(argv) == Some("install");
+        return first_command(argv, PIP_VALUE_FLAGS) == Some("install");
     }
     if p == "uv" {
-        return matches!(first_positional(argv), Some("pip" | "sync"))
+        return matches!(first_command(argv, UV_VALUE_FLAGS), Some("pip" | "sync"))
             && (argv.iter().any(|a| a == "install") || argv.iter().any(|a| a == "sync"));
+    }
+    if p == "poetry" {
+        return matches!(
+            first_command(argv, POETRY_VALUE_FLAGS),
+            Some("install" | "sync" | "update")
+        );
     }
     false
 }

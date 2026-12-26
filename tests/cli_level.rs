@@ -430,3 +430,145 @@ fn invalid_level_fails_startup() {
         stderr
     );
 }
+
+#[test]
+fn health_check_does_not_create_or_modify_log() {
+    let dir = temp_dir("health-log");
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let upstream = TestUpstream::start();
+    let config = write_config(&dir, 3, &upstream.url());
+    let (guard, port) = start_proxy(&["--config", &config, "--port", "0"], &home);
+    let _guard = guard;
+    wait_for_health(port);
+
+    let log = home.join(".cache/token-saver/proxy.jsonl");
+    let before = std::fs::read_to_string(&log).unwrap_or_default();
+    assert!(before.is_empty(), "unexpected initial log: {}", before);
+
+    let health = http_request(port, "GET", "/health", "");
+    assert!(health.starts_with("HTTP/1.1 200"), "{}", health);
+    assert_eq!(std::fs::read_to_string(&log).unwrap_or_default(), before);
+
+    std::fs::write(&log, "sentinel\n").unwrap();
+    let health = http_request(port, "GET", "/health", "");
+    assert!(health.starts_with("HTTP/1.1 200"), "{}", health);
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), "sentinel\n");
+}
+
+#[test]
+fn forwarded_request_without_tool_results_does_not_log() {
+    let dir = temp_dir("no-tool-log");
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let log = home.join(".cache/token-saver/proxy.jsonl");
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    std::fs::write(&log, "sentinel\n").unwrap();
+    let upstream = TestUpstream::start();
+    let config = write_config(&dir, 3, &upstream.url());
+    let (guard, port) = start_proxy(&["--config", &config, "--port", "0"], &home);
+    let _guard = guard;
+    wait_for_health(port);
+
+    let before = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(before, "sentinel\n");
+    let body = serde_json::json!({
+        "model": "gpt-5.4",
+        "input": [{"type": "message", "role": "user", "content": "hello"}]
+    })
+    .to_string();
+    let resp = http_request(port, "POST", "/v1/responses", &body);
+    assert!(resp.starts_with("HTTP/1.1 200"), "{}", resp);
+
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), before);
+}
+
+#[test]
+fn upstream_failure_with_tool_results_does_not_log() {
+    let dir = temp_dir("upstream-fail-log");
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let log = home.join(".cache/token-saver/proxy.jsonl");
+    std::fs::create_dir_all(log.parent().unwrap()).unwrap();
+    std::fs::write(&log, "sentinel\n").unwrap();
+    let dead_port = {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.local_addr().unwrap().port()
+    };
+    let config = write_config(&dir, 3, &format!("http://127.0.0.1:{}", dead_port));
+    let (guard, port) = start_proxy(&["--config", &config, "--port", "0"], &home);
+    let _guard = guard;
+    wait_for_health(port);
+
+    let before = std::fs::read_to_string(&log).unwrap();
+    assert_eq!(before, "sentinel\n");
+    let status = git_status_output();
+    let resp = http_request(
+        port,
+        "POST",
+        "/v1/responses",
+        &responses_body("c1", "git status", status),
+    );
+    assert!(resp.starts_with("HTTP/1.1 502"), "{}", resp);
+
+    assert_eq!(std::fs::read_to_string(&log).unwrap(), before);
+}
+
+#[test]
+fn logged_entry_includes_request_cwd_and_omits_when_absent() {
+    let dir = temp_dir("request-cwd-log");
+    let home = dir.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    let upstream = TestUpstream::start();
+    let config = write_config(&dir, 3, &upstream.url());
+    let (guard, port) = start_proxy(&["--config", &config, "--port", "0"], &home);
+    let _guard = guard;
+    wait_for_health(port);
+
+    let status = git_status_output();
+    let body = serde_json::json!({
+        "model": "gpt-5.4",
+        "cwd": " /work/proj ",
+        "input": [
+            {"type": "function_call", "call_id": "c1", "name": "exec_command",
+             "arguments": serde_json::json!({"cmd": "git status"}).to_string()},
+            {"type": "function_call_output", "call_id": "c1", "output": status}
+        ]
+    })
+    .to_string();
+    let resp = http_request(port, "POST", "/v1/responses", &body);
+    assert!(resp.starts_with("HTTP/1.1 200"), "{}", resp);
+
+    let logged = entries(&home);
+    assert_eq!(logged.len(), 1);
+    assert_eq!(logged[0]["cwd"], "/work/proj");
+
+    let resp = http_request(
+        port,
+        "POST",
+        "/v1/responses",
+        &responses_body("c2", "git status", status),
+    );
+    assert!(resp.starts_with("HTTP/1.1 200"), "{}", resp);
+
+    let logged = entries(&home);
+    assert_eq!(logged.len(), 2);
+    assert!(logged[1].get("cwd").is_none(), "{}", logged[1]);
+
+    let blank_cwd = serde_json::json!({
+        "model": "gpt-5.4",
+        "cwd": "   ",
+        "input": [
+            {"type": "function_call", "call_id": "c3", "name": "exec_command",
+             "arguments": serde_json::json!({"cmd": "git status"}).to_string()},
+            {"type": "function_call_output", "call_id": "c3", "output": status}
+        ]
+    })
+    .to_string();
+    let resp = http_request(port, "POST", "/v1/responses", &blank_cwd);
+    assert!(resp.starts_with("HTTP/1.1 200"), "{}", resp);
+
+    let logged = entries(&home);
+    assert_eq!(logged.len(), 3);
+    assert!(logged[2].get("cwd").is_none(), "{}", logged[2]);
+}

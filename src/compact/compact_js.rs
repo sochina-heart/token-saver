@@ -2,8 +2,31 @@ use super::filter::{
     diagnostic_requested, group_diagnostics, is_error_line, is_warning_line, join_lines,
     prepare_log,
 };
-use super::match_cmd::{bash_argv, first_positional, program_name};
+use super::match_cmd::{bash_argv, first_command, program_name};
 use super::{Compactor, Context, ToolInput};
+
+const NPM_VALUE_FLAGS: &[&str] = &[
+    "--prefix",
+    "--depth",
+    "-w",
+    "--workspace",
+    "--include",
+    "--omit",
+    "--userconfig",
+    "--cache",
+    "--registry",
+    "--install-strategy",
+];
+const PNPM_VALUE_FLAGS: &[&str] = &[
+    "-C",
+    "--dir",
+    "--filter",
+    "-F",
+    "--depth",
+    "--workspace-concurrency",
+];
+const YARN_VALUE_FLAGS: &[&str] = &["--cwd", "--modules-folder"];
+const BUN_VALUE_FLAGS: &[&str] = &["--cwd", "-c", "--config"];
 
 pub struct JsTestCompactor;
 pub struct JsBuildCompactor;
@@ -93,6 +116,20 @@ fn is_js_pkg(name: &str) -> bool {
     matches!(name, "npm" | "pnpm" | "yarn" | "bun")
 }
 
+fn js_value_flags(prog: &str) -> &'static [&'static str] {
+    match prog {
+        "npm" => NPM_VALUE_FLAGS,
+        "pnpm" => PNPM_VALUE_FLAGS,
+        "yarn" => YARN_VALUE_FLAGS,
+        "bun" => BUN_VALUE_FLAGS,
+        _ => &[],
+    }
+}
+
+pub(crate) fn js_subcommand(argv: &[String]) -> Option<&str> {
+    first_command(argv, js_value_flags(&prog(argv)))
+}
+
 fn is_js_test(argv: &[String]) -> bool {
     let p = prog(argv);
     if matches!(p.as_str(), "jest" | "vitest") {
@@ -101,7 +138,7 @@ fn is_js_test(argv: &[String]) -> bool {
     if !is_js_pkg(&p) {
         return false;
     }
-    match first_positional(argv) {
+    match js_subcommand(argv) {
         Some("test") => true,
         Some("run") => argv.iter().any(|a| a == "test"),
         _ => false,
@@ -119,7 +156,7 @@ fn is_js_build(argv: &[String]) -> bool {
     if !is_js_pkg(&p) {
         return false;
     }
-    match first_positional(argv) {
+    match js_subcommand(argv) {
         Some("build") => true,
         Some("run") => argv.iter().any(|a| a == "build"),
         _ => false,
@@ -131,7 +168,7 @@ fn is_js_install(argv: &[String]) -> bool {
     if p == "yarn" && argv.len() == 1 {
         return true;
     }
-    is_js_pkg(&p) && matches!(first_positional(argv), Some("install" | "i" | "add" | "ci"))
+    is_js_pkg(&p) && matches!(js_subcommand(argv), Some("install" | "i" | "add" | "ci"))
 }
 
 fn compact_js_test(raw: &str, ctx: &Context) -> String {

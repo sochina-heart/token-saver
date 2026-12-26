@@ -454,6 +454,8 @@ fn git_status_compact_and_match() {
         "git status --porcelain=v2",
         "git status -s",
         "git status --short",
+        "git status -sb",
+        "git status -bs",
         "cd /tmp && git status --porcelain",
         "GIT_PAGER=cat git status -s",
     ] {
@@ -520,6 +522,8 @@ fn git_status_compact_and_match() {
         ("Bash", json!({"command": "git status --porcelain"}), false),
         ("Bash", json!({"command": "git status -s"}), false),
         ("Bash", json!({"command": "git status --short"}), false),
+        ("Bash", json!({"command": "git status -sb"}), false),
+        ("Bash", json!({"command": "git status -bs"}), false),
         (
             "Bash",
             json!({"command": "git status --porcelain=v2"}),
@@ -774,6 +778,682 @@ fn git_diff_tests() {
             &json!({"command": cmd}).as_object().unwrap().clone()
         ));
     }
+}
+
+fn diff_with_exact_stripped_lines(context_lines: usize) -> String {
+    let mut lines = vec![
+        "diff --git a/f.txt b/f.txt".to_string(),
+        "index 1111111..2222222 100644".to_string(),
+        "--- a/f.txt".to_string(),
+        "+++ b/f.txt".to_string(),
+        "@@ -1,156 +1,156 @@".to_string(),
+    ];
+    for i in 0..context_lines {
+        lines.push(format!(" context {}", i));
+    }
+    lines.push("+added line".to_string());
+    let mut s = lines.join("\n");
+    s.push('\n');
+    s
+}
+
+fn long_change_diff(pairs: usize) -> String {
+    let mut s = String::from(concat!(
+        "diff --git a/big.txt b/big.txt\n",
+        "index 1111111..2222222 100644\n",
+        "--- a/big.txt\n",
+        "+++ b/big.txt\n",
+        "@@ -1,200 +1,200 @@\n",
+    ));
+    for i in 0..pairs {
+        s.push_str(&format!("-old {}\n+new {}\n", i, i));
+    }
+    s
+}
+
+fn many_file_diff(files: usize, context_per_file: usize) -> String {
+    let mut s = String::new();
+    for f in 0..files {
+        s.push_str(&format!("diff --git a/f{}.txt b/f{}.txt\n", f, f));
+        s.push_str(&format!("--- a/f{}.txt\n+++ b/f{}.txt\n", f, f));
+        s.push_str("@@ -1,5 +1,5 @@\n");
+        for c in 0..context_per_file {
+            s.push_str(&format!(" context {} {}\n", f, c));
+        }
+        s.push_str(&format!("-old {}\n+new {}\n", f, f));
+    }
+    s
+}
+
+fn context_only_long_diff(files: usize, context_per_file: usize) -> String {
+    let mut s = String::new();
+    for f in 0..files {
+        s.push_str(&format!("diff --git a/f{}.txt b/f{}.txt\n", f, f));
+        s.push_str(&format!("--- a/f{}.txt\n+++ b/f{}.txt\n", f, f));
+        s.push_str("@@ -1,5 +1,5 @@\n");
+        for c in 0..context_per_file {
+            s.push_str(&format!(" context {} {}\n", f, c));
+        }
+    }
+    s
+}
+
+#[test]
+fn git_diff_short_keeps_context_and_no_newline_marker() {
+    let input = concat!(
+        "diff --git a/a.txt b/a.txt\n",
+        "index 1111111..2222222 100644\n",
+        "similarity index 90%\n",
+        "rename from a.txt\n",
+        "rename to b.txt\n",
+        "--- a/a.txt\n",
+        "+++ b/b.txt\n",
+        "@@ -1,2 +1,2 @@\n",
+        " context line\n",
+        "-old line\n",
+        "\\ No newline at end of file\n",
+        "+new line\n",
+    );
+    let out = GitDiffCompactor
+        .compact(input, &Context::default())
+        .unwrap();
+    for gone in ["diff --git", "index 1111111", "similarity index"] {
+        assert!(!out.contains(gone), "unexpected {} in {}", gone, out);
+    }
+    for want in [
+        "--- a/a.txt",
+        "+++ b/b.txt",
+        "@@ -1,2 +1,2 @@",
+        " context line",
+        "\\ No newline at end of file",
+        "-old line",
+        "+new line",
+    ] {
+        assert!(out.contains(want), "missing {} in {}", want, out);
+    }
+}
+
+#[test]
+fn git_diff_threshold_boundary_keeps_or_drops_context() {
+    let at_limit = diff_with_exact_stripped_lines(156);
+    let out = GitDiffCompactor
+        .compact(&at_limit, &Context::default())
+        .unwrap();
+    assert!(out.contains(" context 0"), "{}", out);
+    assert!(out.contains(" context 155"), "{}", out);
+    assert!(out.contains("+added line"), "{}", out);
+    assert!(!out.contains("more diff lines"), "{}", out);
+
+    let over_limit = diff_with_exact_stripped_lines(157);
+    let out = GitDiffCompactor
+        .compact(&over_limit, &Context::default())
+        .unwrap();
+    assert!(!out.contains(" context 0"), "{}", out);
+    for want in [
+        "--- a/f.txt",
+        "+++ b/f.txt",
+        "@@ -1,156 +1,156 @@",
+        "+added line",
+    ] {
+        assert!(out.contains(want), "missing {} in {}", want, out);
+    }
+    assert!(!out.contains("more diff lines"), "{}", out);
+}
+
+#[test]
+fn git_diff_long_single_file_line_cap() {
+    let input = long_change_diff(100);
+    let out = GitDiffCompactor
+        .compact(&input, &Context::default())
+        .unwrap();
+    assert!(out.contains("... +123 more diff lines"), "{}", out);
+    assert!(!out.contains("more files"), "{}", out);
+    assert!(out.contains("-old 0"), "{}", out);
+    assert!(!out.contains("+new 99"), "{}", out);
+    assert_eq!(out.lines().count(), 81);
+    assert!(out.len() <= input.len());
+}
+
+#[test]
+fn git_diff_long_file_count_cap() {
+    let input = many_file_diff(22, 3);
+    let out = GitDiffCompactor
+        .compact(&input, &Context::default())
+        .unwrap();
+    assert!(out.contains("... +2 more files"), "{}", out);
+    assert!(!out.contains("more diff lines"), "{}", out);
+    assert!(out.contains("f0.txt"), "{}", out);
+    assert!(out.contains("f19.txt"), "{}", out);
+    assert!(!out.contains("f20.txt"), "{}", out);
+    assert!(!out.contains("f21.txt"), "{}", out);
+    assert!(out.len() <= input.len());
+}
+
+#[test]
+fn git_diff_long_preserves_special_headers_per_file() {
+    let mut input = long_change_diff(100);
+    input.push_str(concat!(
+        "diff --git a/logo.png b/logo.png\n",
+        "index 3333333..4444444 100644\n",
+        "Binary files a/logo.png and b/logo.png differ\n",
+        "diff --git a/old/path.go b/new/path.go\n",
+        "similarity index 98%\n",
+        "rename from old/path.go\n",
+        "rename to new/path.go\n",
+        "index 5555555..6666666 100644\n",
+        "--- a/old/path.go\n",
+        "+++ b/new/path.go\n",
+        "@@ -1 +1 @@\n",
+        "-old line\n",
+        "+new line\n",
+        "diff --git a/new.txt b/new.txt\n",
+        "new file mode 100644\n",
+        "index 0000000..e69de29\n",
+        "--- /dev/null\n",
+        "+++ b/new.txt\n",
+        "@@ -0,0 +1 @@\n",
+        "+hello\n",
+        "diff --git a/old.txt b/old.txt\n",
+        "deleted file mode 100644\n",
+        "index e69de29..0000000\n",
+        "--- a/old.txt\n",
+        "+++ /dev/null\n",
+        "@@ -1 +0,0 @@\n",
+        "-gone\n",
+    ));
+    let out = GitDiffCompactor
+        .compact(&input, &Context::default())
+        .unwrap();
+    let footer = "... +123 more diff lines";
+    assert!(out.contains(footer), "{}", out);
+    for want in [
+        "Binary files a/logo.png and b/logo.png differ",
+        "rename from old/path.go",
+        "rename to new/path.go",
+        "new file mode 100644",
+        "deleted file mode 100644",
+    ] {
+        assert!(out.contains(want), "missing {} in {}", want, out);
+    }
+    let footer_pos = out.find(footer).unwrap();
+    let binary_pos = out.find("Binary files a/logo.png").unwrap();
+    assert!(footer_pos < binary_pos, "{}", out);
+    assert_eq!(out.matches(footer).count(), 1, "{}", out);
+    assert!(out.len() <= input.len());
+}
+
+#[test]
+fn git_diff_context_only_long_is_bounded_and_never_expands() {
+    let input = context_only_long_diff(25, 5);
+    let out = GitDiffCompactor
+        .compact(&input, &Context::default())
+        .unwrap();
+    assert!(out.contains("... +5 more files"), "{}", out);
+    assert!(!out.contains(" context "), "{}", out);
+    assert!(!out.contains("more diff lines"), "{}", out);
+    assert!(out.len() <= input.len());
+
+    let mut fallback = String::from("--- a\n+++ b\n");
+    for _ in 0..79 {
+        fallback.push_str(" ctx\n");
+    }
+    fallback.push_str("--- c\n+++ d\n");
+    for _ in 0..78 {
+        fallback.push_str(" ctx\n");
+    }
+    assert_eq!(fallback.lines().count(), 161);
+    let out = GitDiffCompactor
+        .compact(&fallback, &Context::default())
+        .unwrap();
+    assert_eq!(out, fallback);
+    assert!(out.len() <= fallback.len());
+}
+
+#[test]
+fn git_diff_levels_scale_thresholds() {
+    let raw = {
+        let mut s = String::from(concat!(
+            "diff --git a/f.txt b/f.txt\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/f.txt\n",
+            "+++ b/f.txt\n",
+            "@@ -1,200 +1,200 @@\n",
+        ));
+        for i in 0..5 {
+            s.push_str(&format!(" context {}\n", i));
+        }
+        for i in 0..100 {
+            s.push_str(&format!("-old {}\n+new {}\n", i, i));
+        }
+        s
+    };
+    let l1 = compact_at(1, "git diff", &raw);
+    let l2 = compact_at(2, "git diff", &raw);
+    let l3 = compact_at(3, "git diff", &raw);
+    let l4 = compact_at(4, "git diff", &raw);
+    for res in [&l1, &l2, &l3, &l4] {
+        assert_eq!(res.compactor_name, "git_diff");
+        assert!(res.output.len() <= raw.len());
+    }
+    assert_eq!(l1.output.lines().count(), 208);
+    assert!(l1.output.contains(" context 0"), "{}", l1.output);
+    assert_eq!(l2.output.lines().count(), 81);
+    assert!(!l2.output.contains(" context 0"), "{}", l2.output);
+    assert_eq!(l3.output.lines().count(), 41);
+    assert_eq!(l4.output.lines().count(), 41);
+    assert!(l1.output.lines().count() > l2.output.lines().count());
+    assert!(l2.output.lines().count() > l3.output.lines().count());
+    assert_eq!(l3.output.lines().count(), l4.output.lines().count());
+
+    let many = many_file_diff(22, 3);
+    let m1 = compact_at(1, "git diff", &many);
+    let m2 = compact_at(2, "git diff", &many);
+    let m3 = compact_at(3, "git diff", &many);
+    let m4 = compact_at(4, "git diff", &many);
+    for res in [&m1, &m2, &m3, &m4] {
+        assert_eq!(res.compactor_name, "git_diff");
+        assert!(res.output.len() <= many.len());
+    }
+    assert!(!m1.output.contains("more files"), "{}", m1.output);
+    assert!(m1.output.contains(" context 0 0"), "{}", m1.output);
+    assert!(m2.output.contains("... +2 more files"), "{}", m2.output);
+    assert!(m2.output.contains("f19.txt"), "{}", m2.output);
+    assert!(!m2.output.contains("f20.txt"), "{}", m2.output);
+    assert!(m3.output.contains("... +12 more files"), "{}", m3.output);
+    assert!(m3.output.contains("f9.txt"), "{}", m3.output);
+    assert!(!m3.output.contains("f10.txt"), "{}", m3.output);
+    assert!(m4.output.contains("... +12 more files"), "{}", m4.output);
+}
+
+#[test]
+fn diff_command_uses_unified_diff_compactor() {
+    let short = "--- a.txt\n+++ b.txt\n@@ -1,2 +1,2 @@\n context\n-old\n+new\n";
+    let ctx = Context::with_command("diff -u a.txt b.txt");
+    let res = compact_at(2, "diff -u a.txt b.txt", short);
+    assert_eq!(res.compactor_name, "diff");
+    assert_eq!(res.output, compact_unified_diff(short, &ctx));
+    assert!(res.output.contains(" context"));
+    assert!(res.output.contains("-old") && res.output.contains("+new"));
+
+    let mut long = String::from("--- a.txt\n+++ b.txt\n@@ -1,200 +1,200 @@\n");
+    for i in 0..100 {
+        long.push_str(&format!(" context {}\n-old {}\n+new {}\n", i, i, i));
+    }
+    let res = compact_at(2, "diff -u a.txt b.txt", &long);
+    assert_eq!(res.compactor_name, "diff");
+    assert_eq!(res.output, compact_unified_diff(&long, &ctx));
+    assert!(!res.output.contains(" context "), "{}", res.output);
+    for want in [
+        "--- a.txt",
+        "+++ b.txt",
+        "@@ -1,200 +1,200 @@",
+        "-old 0",
+        "+new 0",
+    ] {
+        assert!(
+            res.output.contains(want),
+            "missing {} in {}",
+            want,
+            res.output
+        );
+    }
+    assert!(
+        res.output.contains("... +123 more diff lines"),
+        "{}",
+        res.output
+    );
+    assert!(res.output.len() <= long.len());
+}
+
+#[test]
+fn git_show_blob_keeps_long_source_and_commit_diff_compacts() {
+    let mut blob = String::new();
+    for i in 0..220 {
+        blob.push_str(&format!("fn line_{}() {{}}\n", i));
+    }
+    let res = compact_at(2, "git show HEAD:src/main.rs", &blob);
+    assert_eq!(res.compactor_name, "git_show");
+    assert_eq!(res.output, blob);
+    assert!(!res.changed);
+
+    let diff = concat!(
+        "commit abc1234\n",
+        "Author: Test <t@e>\n",
+        "\n",
+        "    feat: add greeting\n",
+        "\n",
+        "diff --git a/src/main.rs b/src/main.rs\n",
+        "index 1111111..2222222 100644\n",
+        "--- a/src/main.rs\n",
+        "+++ b/src/main.rs\n",
+        "@@ -1 +1,2 @@\n",
+        " fn main() {}\n",
+        "+// hi\n",
+    );
+    let res = compact_at(2, "git show HEAD", diff);
+    assert_eq!(res.compactor_name, "git_show");
+    assert!(res.changed);
+    assert!(res.output.contains("commit abc1234"));
+    assert!(res.output.contains("+// hi"));
+    assert!(!res.output.contains("diff --git"));
+    assert!(!res.output.contains("index 1111111"));
+}
+
+#[test]
+fn git_show_blob_markdown_dash_headers_stay_raw() {
+    let mut blob = String::from("--- title ---\n+++ extra +++\n");
+    for i in 0..220 {
+        blob.push_str(&format!("markdown line {}\n", i));
+    }
+    blob.push_str("tail-marker\n");
+    let res = compact_at(2, "git show HEAD:notes.md", &blob);
+    assert_eq!(res.compactor_name, "git_show");
+    assert_eq!(res.output, blob);
+    assert!(!res.changed);
+    assert!(!res.output.contains("more diff lines"));
+    assert!(res.output.ends_with("tail-marker\n"));
+}
+
+#[test]
+fn git_show_blob_rust_dash_headers_stay_raw() {
+    let mut blob = String::from("--- a/notes.rs\n+++ b/notes.rs\n");
+    for i in 0..220 {
+        blob.push_str(&format!("fn f_{}() {{}}\n", i));
+    }
+    blob.push_str("tail-marker\n");
+    let res = compact_at(2, "git show HEAD:notes.rs", &blob);
+    assert_eq!(res.compactor_name, "git_show");
+    assert_eq!(res.output, blob);
+    assert!(!res.changed);
+}
+
+#[test]
+fn git_show_blob_with_git_c_and_colon_and_separator() {
+    let mut blob = String::from("--- title ---\n+++ extra +++\n");
+    for i in 0..220 {
+        blob.push_str(&format!("markdown line {}\n", i));
+    }
+    blob.push_str("tail-marker\n");
+    for cmd in ["git -C /repo show HEAD:notes.md", "git show :notes.md"] {
+        let res = compact_at(2, cmd, &blob);
+        assert_eq!(res.compactor_name, "git_show", "cmd {}", cmd);
+        assert_eq!(res.output, blob, "cmd {}", cmd);
+        assert!(!res.changed, "cmd {}", cmd);
+    }
+
+    let diff = concat!(
+        "commit abc1234\n",
+        "diff --git a/notes.md b/notes.md\n",
+        "index 1111111..2222222 100644\n",
+        "--- a/notes.md\n",
+        "+++ b/notes.md\n",
+        "@@ -1 +1 @@\n",
+        "-old\n",
+        "+new\n",
+    );
+    let res = compact_at(2, "git show HEAD -- notes.md", diff);
+    assert_eq!(res.compactor_name, "git_show");
+    assert!(res.changed);
+    assert!(!res.output.contains("diff --git"));
+    assert!(res.output.contains("+new"));
+}
+
+#[test]
+fn git_show_colored_non_diff_preserves_ansi() {
+    let colored_commit = "\x1b[33mcommit abc1234\x1b[0m\nAuthor: Test <t@e>\n\n    subject\n";
+    let res = compact_at(2, "git show HEAD", colored_commit);
+    assert_eq!(res.compactor_name, "git_show");
+    assert_eq!(res.output, colored_commit);
+    assert!(!res.changed);
+    assert!(res.output.contains("\x1b[33m"));
+
+    let colored_blob = "\x1b[31mfn main() {}\x1b[0m\n";
+    let res = compact_at(2, "git show HEAD:src/main.rs", colored_blob);
+    assert_eq!(res.compactor_name, "git_show");
+    assert_eq!(res.output, colored_blob);
+    assert!(res.output.contains("\x1b[31m"));
+}
+
+#[test]
+fn git_show_recognizes_diff_headers_and_real_hunks() {
+    let cc = concat!(
+        "commit abc1234\n",
+        "diff --cc file.txt\n",
+        "index 1111111..2222222\n",
+        "--- a/file.txt\n",
+        "+++ b/file.txt\n",
+        "@@@ -1,1 -1,1 +1,1 @@@\n",
+        " context\n",
+        "- old\n",
+        "++new\n",
+    );
+    let res = compact_at(2, "git show HEAD", cc);
+    assert_eq!(res.compactor_name, "git_show");
+    assert!(res.changed);
+    assert!(!res.output.contains("index 1111111"));
+    assert!(res.output.contains("++new"));
+
+    let combined = concat!(
+        "commit abc1234\n",
+        "diff --combined file.txt\n",
+        "index 3333333..4444444\n",
+        "--- a/file.txt\n",
+        "+++ b/file.txt\n",
+        "@@@ -1,1 -1,1 +1,1 @@@\n",
+        " context\n",
+        "- old\n",
+        "++new\n",
+    );
+    let res = compact_at(2, "git show HEAD", combined);
+    assert_eq!(res.compactor_name, "git_show");
+    assert!(res.changed);
+    assert!(!res.output.contains("index 3333333"));
+    assert!(res.output.contains("++new"));
+
+    for header in ["@@ -1,3 +1,4 @@", "@@@ -1,3 -1,3 +1,4 @@@"] {
+        let mut raw = format!("commit abc1234\n--- a/x\n+++ b/x\n{}\n", header);
+        for i in 0..200 {
+            raw.push_str(&format!(" context {}\n", i));
+        }
+        let res = compact_at(2, "git show HEAD", &raw);
+        assert_eq!(res.compactor_name, "git_show");
+        assert!(res.changed, "header {}", header);
+        assert!(!res.output.contains("context 100"), "header {}", header);
+        assert!(res.output.contains(header), "header {}", header);
+        assert!(res.output.len() <= raw.len(), "header {}", header);
+    }
+}
+
+#[test]
+fn git_show_dash_headers_without_diff_markers_stay_raw() {
+    let mut raw = String::from("commit abc1234\n--- a/x\n+++ b/x\n");
+    for i in 0..200 {
+        raw.push_str(&format!("plain line {}\n", i));
+    }
+    let res = compact_at(2, "git show HEAD", &raw);
+    assert_eq!(res.compactor_name, "git_show");
+    assert_eq!(res.output, raw);
+    assert!(!res.changed);
+}
+
+#[test]
+fn git_show_blob_with_non_hunk_at_at_stays_raw() {
+    let mut raw = String::from("fn first() {}\n");
+    for i in 0..220 {
+        if i == 100 {
+            raw.push_str("@@ not a hunk\n");
+        }
+        raw.push_str(&format!("fn line_{}() {{}}\n", i));
+    }
+    raw.push_str("tail-marker\n");
+    for cmd in ["git show HEAD:notes.rs", "git show HEAD"] {
+        let res = compact_at(2, cmd, &raw);
+        assert_eq!(res.compactor_name, "git_show", "cmd {}", cmd);
+        assert_eq!(res.output, raw, "cmd {}", cmd);
+        assert!(!res.changed, "cmd {}", cmd);
+        assert!(!res.output.contains("more diff lines"), "cmd {}", cmd);
+        assert!(res.output.ends_with("tail-marker\n"), "cmd {}", cmd);
+    }
+}
+
+#[test]
+fn git_show_invalid_markers_are_not_diff() {
+    let cases = [
+        (
+            "lone ---",
+            "commit abc1234\n---\nindex 1111111..2222222 100644\nplain\n",
+        ),
+        (
+            "lone +++",
+            "commit abc1234\n+++\nindex 1111111..2222222 100644\nplain\n",
+        ),
+        (
+            "---xxx",
+            "commit abc1234\n---xxx\nindex 1111111..2222222 100644\nplain\n",
+        ),
+        (
+            "+++yyy",
+            "commit abc1234\n+++yyy\nindex 1111111..2222222 100644\nplain\n",
+        ),
+        (
+            "@@",
+            "commit abc1234\n@@\nindex 1111111..2222222 100644\nplain\n",
+        ),
+        (
+            "@@foo",
+            "commit abc1234\n@@foo\nindex 1111111..2222222 100644\nplain\n",
+        ),
+        (
+            "@@@x",
+            "commit abc1234\n@@@x\nindex 1111111..2222222 100644\nplain\n",
+        ),
+    ];
+    for (label, raw) in cases {
+        let res = compact_at(2, "git show HEAD", raw);
+        assert_eq!(res.compactor_name, "git_show", "case {}", label);
+        assert_eq!(res.output, raw, "case {}", label);
+        assert!(!res.changed, "case {}", label);
+    }
+}
+
+#[test]
+fn git_show_strips_ansi_before_diff_detection() {
+    let colored_header = concat!(
+        "commit abc1234\n",
+        "\x1b[1mdiff --git a/x b/x\x1b[0m\n",
+        "\x1b[2mindex 1111111..2222222 100644\x1b[0m\n",
+        "--- a/x\n",
+        "+++ b/x\n",
+        "@@ -1 +1 @@\n",
+        "-old\n",
+        "+new\n",
+    );
+    let res = compact_at(2, "git show HEAD", colored_header);
+    assert_eq!(res.compactor_name, "git_show");
+    assert!(res.changed);
+    assert!(!res.output.contains("\x1b["));
+    assert!(!res.output.contains("diff --git"));
+    assert!(!res.output.contains("index 1111111"));
+    assert!(res.output.contains("+new"));
+
+    let colored_hunk = concat!(
+        "commit abc1234\n",
+        "--- a/x\n",
+        "+++ b/x\n",
+        "\x1b[36m@@ -1,3 +1,4 @@\x1b[0m\n",
+        "\x1b[31m-old\x1b[0m\n",
+        "\x1b[32m+new\x1b[0m\n",
+    );
+    let res = compact_at(2, "git show HEAD", colored_hunk);
+    assert_eq!(res.compactor_name, "git_show");
+    assert!(res.changed);
+    assert!(!res.output.contains("\x1b["));
+    assert!(res.output.contains("@@ -1,3 +1,4 @@"));
+    assert!(res.output.contains("+new"));
+}
+
+#[test]
+fn git_diff_show_log_flags_and_path_substrings() {
+    let diff_raw = concat!(
+        "diff --git a/x b/x\n",
+        "index 1111111..2222222 100644\n",
+        "--- a/x\n",
+        "+++ b/x\n",
+        "@@ -1 +1 @@\n",
+        "-old\n",
+        "+new\n",
+    );
+    for cmd in ["git diff --stat", "git diff --name-only"] {
+        let res = compact_at(2, cmd, diff_raw);
+        assert_eq!(res.compactor_name, "passthrough", "cmd {}", cmd);
+        assert_eq!(res.output, diff_raw, "cmd {}", cmd);
+    }
+    let res = compact_at(2, "git show --name-status HEAD", diff_raw);
+    assert_eq!(res.compactor_name, "passthrough");
+    assert_eq!(res.output, diff_raw);
+
+    let stat = concat!(
+        "commit abc1234567890\n",
+        "Author: Alice <alice@example.com>\n",
+        "Date:   Mon Jan 1 00:00:00 2024 +0000\n",
+        "\n",
+        "    fix: adjust parser\n",
+        "\n",
+        " src/app.rs | 2 +-\n",
+        " 1 file changed, 1 insertion(+), 1 deletion(-)\n",
+    );
+    let res = compact_at(2, "git log --stat -n 1", stat);
+    assert_eq!(res.compactor_name, "git_log");
+    assert!(res.output.contains("src/app.rs | 2 +-"));
+    assert!(res.output.contains("1 file changed"));
+    assert!(res.output.len() <= stat.len());
+
+    let log_raw = "commit abc1234\n\n    fix: one\n";
+    let res = compact_at(2, "git log --name-only", log_raw);
+    assert_eq!(res.compactor_name, "passthrough");
+    assert_eq!(res.output, log_raw);
+
+    let res = compact_at(2, "git diff -- docs/name-status.md", diff_raw);
+    assert_eq!(res.compactor_name, "git_diff");
+    assert!(res.changed);
+    assert!(!res.output.contains("diff --git"));
+    assert!(res.output.contains("+new"));
+
+    let res = compact_at(2, "git show HEAD -- docs/stat-notes.md", diff_raw);
+    assert_eq!(res.compactor_name, "git_show");
+    assert!(res.changed);
+    assert!(!res.output.contains("diff --git"));
+    assert!(res.output.contains("+new"));
+
+    let mut full_log = String::new();
+    for i in 0..25 {
+        full_log.push_str(&format!(
+            "commit abc{:04}\nAuthor: Alice <alice@example.com>\nDate:   Mon Jan 1 00:00:00 2024 +0000\n\n    fix: change {}\n\n",
+            i, i
+        ));
+    }
+    let res = compact_at(2, "git log -- docs/name-only.md", &full_log);
+    assert_eq!(res.compactor_name, "git_log");
+    assert!(res.output.contains("... +5 more commits"), "{}", res.output);
+    assert!(res.output.len() <= full_log.len());
+}
+
+#[test]
+fn cmd_has_any_flag_handles_equals_and_ignores_path_substrings() {
+    assert!(cmd_has_any_flag("git diff --stat=80", &["--stat"]));
+    assert!(cmd_has_any_flag(
+        "git log --name-only=changed",
+        &["--name-only"]
+    ));
+    assert!(cmd_has_any_flag(
+        "git show --name-status=unique HEAD",
+        &["--name-status"]
+    ));
+    assert!(!cmd_has_any_flag("git diff -- docs/--stat", &["--stat"]));
+    assert!(!cmd_has_any_flag(
+        "git log -- docs/name-only.md",
+        &["--name-only"]
+    ));
 }
 
 #[test]
@@ -2257,6 +2937,316 @@ fn cargo_pytest_gradle_compactors_keep_diagnostics() {
 }
 
 #[test]
+fn git_status_short_branch_flags_passthrough_unchanged() {
+    let raw = concat!(
+        "## main...origin/main\n",
+        " M src/compact/compact_git_status.rs\n",
+        "?? docs/testing/2026-12-26-pending-status-and-exitfirst.md\n",
+    );
+    for cmd in ["git status -sb", "git status -bs"] {
+        let res = compact_at(2, cmd, raw);
+        assert_eq!(res.compactor_name, "passthrough", "cmd {}", cmd);
+        assert_eq!(res.output, raw, "cmd {}", cmd);
+        assert!(!res.changed, "cmd {}", cmd);
+        assert!(
+            !res.output.contains("nothing to commit"),
+            "cmd {} rewrote short status: {}",
+            cmd,
+            res.output
+        );
+    }
+}
+
+#[test]
+fn git_status_nul_separated_short_format_passthrough_unchanged() {
+    let raw = " M src/compact/compact_git_status.rs\0?? docs/testing/pending.md\0";
+    let c = GitStatusCompactor;
+    assert!(
+        !c.matches(
+            "Bash",
+            &json!({"command": "git status -z"})
+                .as_object()
+                .unwrap()
+                .clone()
+        ),
+        "git status -z should not match git_status"
+    );
+    let res = compact_at(2, "git status -z", raw);
+    assert_eq!(res.compactor_name, "passthrough");
+    assert_eq!(res.output, raw);
+    assert!(!res.changed);
+    assert!(
+        !res.output.contains("nothing to commit"),
+        "rewrote nul-separated status: {}",
+        res.output
+    );
+}
+
+#[test]
+fn git_status_verbose_keeps_attached_diff_unchanged() {
+    let raw = concat!(
+        "On branch main\n",
+        "Changes not staged for commit:\n",
+        "  (use \"git add <file>...\" to update what will be committed)\n",
+        "\tmodified:   a.txt\n",
+        "\n",
+        "diff --git a/a.txt b/a.txt\n",
+        "index 5626abf..2bdf67a 100644\n",
+        "--- a/a.txt\n",
+        "+++ b/a.txt\n",
+        "@@ -1 +1 @@\n",
+        "-one\n",
+        "+two\n",
+    );
+    let c = GitStatusCompactor;
+    for cmd in ["git status -v", "git status -vv", "git status --verbose"] {
+        assert!(
+            !c.matches(
+                "Bash",
+                &json!({"command": cmd}).as_object().unwrap().clone()
+            ),
+            "cmd {}",
+            cmd
+        );
+        let res = compact_at(2, cmd, raw);
+        assert_eq!(res.compactor_name, "passthrough", "cmd {}", cmd);
+        assert_eq!(res.output, raw, "cmd {}", cmd);
+        assert!(!res.changed, "cmd {}", cmd);
+        assert!(
+            res.output.contains("diff --git a/a.txt b/a.txt"),
+            "cmd {}",
+            cmd
+        );
+        assert!(res.output.contains("@@ -1 +1 @@"), "cmd {}", cmd);
+        assert!(
+            !res.output.contains("\tdiff --git"),
+            "cmd {} turned diff into a fake file list: {}",
+            cmd,
+            res.output
+        );
+    }
+}
+
+#[test]
+fn git_status_raw_listings_stay_intact_at_level_four() {
+    let mut short = String::from("## main...origin/main\n");
+    for i in 0..50 {
+        short.push_str(&format!(" M src/file{:02}.rs\n", i));
+    }
+    let middle = "src/file25.rs";
+    assert!(short.contains(middle));
+
+    let mut nul = String::new();
+    for i in 0..50 {
+        nul.push_str(&format!(" M src/file{:02}.rs\0", i));
+    }
+
+    let mut verbose = String::from(
+        "On branch main\nChanges not staged for commit:\n\tmodified:   src/file25.rs\n\n",
+    );
+    verbose.push_str("diff --git a/src/file25.rs b/src/file25.rs\n");
+    verbose.push_str("@@ -1 +1 @@\n-old\n+new\n");
+    for i in 0..50 {
+        verbose.push_str(&format!(" context line {:02}\n", i));
+    }
+    verbose.push_str("diff --git a/src/tail.rs b/src/tail.rs\n@@ -2 +2 @@\n-a\n+b\n");
+
+    for (cmd, raw) in [
+        ("git status -s", short.as_str()),
+        ("git status -sb", short.as_str()),
+        ("git status --porcelain", short.as_str()),
+        ("git status -z", nul.as_str()),
+        ("git status -vv", verbose.as_str()),
+    ] {
+        let res = compact_at(4, cmd, raw);
+        assert_eq!(res.compactor_name, "passthrough", "cmd {}", cmd);
+        assert_eq!(res.output, raw, "cmd {}", cmd);
+        assert!(!res.changed, "cmd {}", cmd);
+        assert!(
+            !res.output.contains("omitted"),
+            "cmd {} truncated raw status: {}",
+            cmd,
+            res.output
+        );
+        if cmd != "git status -vv" {
+            assert!(
+                res.output.contains(middle) || res.output.contains("src/file25.rs"),
+                "cmd {} dropped middle file: {}",
+                cmd,
+                res.output
+            );
+        } else {
+            assert!(
+                res.output
+                    .contains("diff --git a/src/file25.rs b/src/file25.rs"),
+                "verbose status dropped diff: {}",
+                res.output
+            );
+            assert!(
+                res.output.contains("context line 25"),
+                "verbose status dropped middle diff line: {}",
+                res.output
+            );
+        }
+    }
+}
+
+#[test]
+fn git_status_ignored_files_keep_ignored_category() {
+    let with_untracked = concat!(
+        "On branch main\n",
+        "Changes not staged for commit:\n",
+        "  (use \"git add <file>...\" to update what will be committed)\n",
+        "\tmodified:   a.txt\n",
+        "\n",
+        "Untracked files:\n",
+        "  (use \"git add <file>...\" to include in what will be committed)\n",
+        "\tnotes.md\n",
+        "\n",
+        "Ignored files:\n",
+        "  (use \"git add -f <file>...\" to include in what will be committed)\n",
+        "\ttarget/\n",
+    );
+    let out = compact_with(&GitStatusCompactor, with_untracked, "git status --ignored");
+    assert!(out.contains("Ignored files:"), "{}", out);
+    assert!(out.contains("target/"), "{}", out);
+    assert!(!out.contains("untracked:  Ignored files:"), "{}", out);
+    assert!(!out.contains("untracked:  target/"), "{}", out);
+    assert!(out.contains("untracked:  notes.md"), "{}", out);
+
+    let without_untracked = concat!(
+        "On branch main\n",
+        "Changes not staged for commit:\n",
+        "  (use \"git add <file>...\" to update what will be committed)\n",
+        "\tmodified:   a.txt\n",
+        "\n",
+        "Ignored files:\n",
+        "  (use \"git add -f <file>...\" to include in what will be committed)\n",
+        "\tignored.txt\n",
+    );
+    let out = compact_with(
+        &GitStatusCompactor,
+        without_untracked,
+        "git status --ignored",
+    );
+    assert!(out.contains("Ignored files:"), "{}", out);
+    assert!(out.contains("ignored.txt"), "{}", out);
+    assert!(
+        !out.contains("Changes not staged for commit:\n\tIgnored files:"),
+        "{}",
+        out
+    );
+    assert!(
+        !out.contains("Changes not staged for commit:\n\tignored.txt"),
+        "{}",
+        out
+    );
+    assert!(
+        out.contains("Changes not staged for commit:\n\tmodified:   a.txt"),
+        "{}",
+        out
+    );
+}
+
+#[test]
+fn git_status_show_stash_keeps_stash_count_line() {
+    let raw = concat!(
+        "On branch main\n",
+        "Changes not staged for commit:\n",
+        "  (use \"git add <file>...\" to update what will be committed)\n",
+        "\tmodified:   a.txt\n",
+        "Your stash currently has 1 entry\n",
+    );
+    let out = compact_with(&GitStatusCompactor, raw, "git status --show-stash");
+    assert!(out.contains("Your stash currently has 1 entry"), "{}", out);
+    assert!(
+        !out.contains("\tYour stash currently has 1 entry"),
+        "stash line was folded into the unstaged file list: {}",
+        out
+    );
+    assert!(
+        out.contains("Changes not staged for commit:\n\tmodified:   a.txt"),
+        "{}",
+        out
+    );
+}
+
+#[test]
+fn pytest_fail_fast_and_gradle_exclude_flags_still_compact() {
+    let pytest = concat!(
+        "============================= test session starts ==============================\n",
+        "collected 3 items\n",
+        "\n",
+        "tests/test_app.py::test_ok PASSED                                        [ 33%]\n",
+        "tests/test_app.py::test_broken FAILED                                    [ 66%]\n",
+        "tests/test_app.py::test_later PASSED                                     [100%]\n",
+        "\n",
+        "=================================== FAILURES ===================================\n",
+        "________________________________ test_broken _________________________________\n",
+        "\n",
+        ">       assert 2 == 3\n",
+        "E       assert 2 == 3\n",
+        "\n",
+        "tests/test_app.py:9: AssertionError\n",
+        "=========================== short test summary info ============================\n",
+        "FAILED tests/test_app.py::test_broken - assert 2 == 3\n",
+        "!!!!!!!!!!!!!!!!!!!!!!!!!! stopping after 1 failures !!!!!!!!!!!!!!!!!!!!!!!!!!!\n",
+        "========================= 1 failed, 2 passed in 0.12s ==========================\n",
+    );
+    let res = compact_at(2, "pytest -x", pytest);
+    assert_eq!(res.compactor_name, "pytest");
+    assert!(res.changed, "{}", res.output);
+    assert!(!res.output.contains("PASSED"), "{}", res.output);
+    assert!(!res.output.contains("test_ok"), "{}", res.output);
+    assert!(res.output.contains("FAILURES"), "{}", res.output);
+    assert!(res.output.contains("test_broken"), "{}", res.output);
+    assert!(res.output.contains("1 failed, 2 passed"), "{}", res.output);
+    assert!(res.output.len() <= pytest.len());
+
+    let gradle = concat!(
+        "Starting a Gradle Daemon (subsequent builds will be faster)\n",
+        "> Configure project :app\n",
+        "> Task :app:compileJava\n",
+        "> Task :app:compileTestJava\n",
+        "> Task :app:test FAILED\n",
+        "\n",
+        "FAILURE: Build failed with an exception.\n",
+        "\n",
+        "* What went wrong:\n",
+        "Execution failed for task ':app:test'.\n",
+        "\n",
+        "BUILD FAILED in 3s\n",
+    );
+    let res = compact_at(2, "./gradlew test -x lint", gradle);
+    assert_eq!(res.compactor_name, "gradle");
+    assert!(res.changed, "{}", res.output);
+    assert!(
+        !res.output.contains("Starting a Gradle Daemon"),
+        "{}",
+        res.output
+    );
+    assert!(
+        !res.output.contains("> Task :app:compileJava"),
+        "{}",
+        res.output
+    );
+    for want in [
+        "FAILURE:",
+        "What went wrong",
+        "Execution failed for task",
+        "BUILD FAILED",
+    ] {
+        assert!(
+            res.output.contains(want),
+            "missing {} in {}",
+            want,
+            res.output
+        );
+    }
+    assert!(res.output.len() <= gradle.len());
+}
+
+#[test]
 fn level_four_preserves_middle_errors_and_head_reads() {
     let mut long_log = String::new();
     for i in 0..120 {
@@ -2533,4 +3523,1639 @@ fn compound_empty_output_segment_aligns_and_compacts_later_segment() {
     );
     assert!(res.changed);
     assert!(res.output.len() < raw.len());
+}
+
+#[test]
+fn glab_json_passthrough() {
+    let mut raw = String::from("{\n");
+    for i in 0..60 {
+        raw.push_str(&format!("  \"item{0}\": {0},\n", i));
+    }
+    raw.push_str("  \"end\": true\n}\n");
+
+    let res = compact_at(2, "glab mr view 123 --json", &raw);
+    assert_eq!(res.compactor_name, "glab");
+    assert_eq!(res.output, raw);
+    assert!(!res.changed);
+
+    let res = compact_at(2, "glab mr view 123", &raw);
+    assert_eq!(res.compactor_name, "glab");
+    assert_ne!(res.output, raw);
+    assert!(res.output.contains("... +"), "{}", res.output);
+    assert!(res.changed);
+}
+
+#[test]
+fn non_bash_registry_compact_stays_passthrough_at_levels_three_and_four() {
+    let mut raw = String::new();
+    for i in 0..120 {
+        raw.push_str("\x1b[31mdup line\x1b[0m\ndup line\ndup line\n");
+        if i == 60 {
+            raw.push_str("ERROR: middle failure\n");
+        }
+        raw.push_str(&format!("INFO repeated log line {}\n", i));
+    }
+    let input: crate::compact::ToolInput = json!({"input": "x", "file_path": "a.rs"})
+        .as_object()
+        .unwrap()
+        .clone();
+    for level in [3, 4] {
+        let reg = registry_at(level);
+        for tool in ["apply_patch", "web_search", "mcp__memory__search", "Read"] {
+            let res = reg.compact(tool, &input, &raw);
+            assert_eq!(
+                res.compactor_name, "passthrough",
+                "level {} tool {}",
+                level, tool
+            );
+            assert_eq!(res.output, raw, "level {} tool {}", level, tool);
+            assert!(!res.changed, "level {} tool {}", level, tool);
+        }
+    }
+}
+
+fn assert_cmd_compactor(cmd: &str, want: &str) {
+    let res = compact_at(2, cmd, "sample output\n");
+    assert_eq!(res.compactor_name, want, "cmd {}", cmd);
+}
+
+fn numbered_lines(prefix: &str, n: usize) -> String {
+    let mut s = String::new();
+    for i in 0..n {
+        s.push_str(&format!("{} {}\n", prefix, i));
+    }
+    s
+}
+
+fn tiny_alternating_lines(n: usize) -> String {
+    let mut s = String::new();
+    for i in 0..n {
+        s.push_str(if i % 2 == 0 { "a\n" } else { "b\n" });
+    }
+    s
+}
+
+#[test]
+fn new_compactor_python_launchers_match() {
+    let cases = [
+        ("poetry run pytest", "pytest"),
+        ("poetry run mvn test", "mvn"),
+        ("poetry -C /tmp run pytest", "pytest"),
+        ("poetry --directory /tmp run pytest", "pytest"),
+        ("uv --directory /tmp run pytest", "pytest"),
+        ("uv --project /tmp run pytest", "pytest"),
+        ("uv run --frozen pytest", "pytest"),
+        ("uv run --directory /tmp pytest", "pytest"),
+        ("uv run -m pytest", "pytest"),
+        ("uv run --module pytest", "pytest"),
+        ("uv run --with httpx pytest", "pytest"),
+        ("python3.12 -m pytest", "pytest"),
+        ("python3.13 -m pytest", "pytest"),
+        ("python3.14 -m unittest", "unittest"),
+        ("uv run python -m pytest", "pytest"),
+        ("poetry run python -m pytest", "pytest"),
+        ("uv run -- pytest", "pytest"),
+        ("poetry run -- pytest", "pytest"),
+        ("poetry run -q pytest", "pytest"),
+        (
+            "uv run --frozen --directory /tmp --with httpx python -m pytest",
+            "pytest",
+        ),
+        ("uv pip install foo", "py_install"),
+        ("uv sync", "py_install"),
+        ("uv run", "passthrough"),
+        ("poetry run", "passthrough"),
+        ("poetry install", "py_install"),
+        ("poetry sync", "py_install"),
+        ("poetry update", "py_install"),
+        ("poetry add foo", "passthrough"),
+        ("python -m unittest", "unittest"),
+        ("python3 -m unittest", "unittest"),
+    ];
+    for (cmd, want) in cases {
+        assert_cmd_compactor(cmd, want);
+    }
+}
+
+#[test]
+fn new_compactor_atomic_commands_match_with_value_flags() {
+    let cases = [
+        ("cargo tree", "cargo_tree"),
+        ("gh pr checks", "gh"),
+        ("gh pr view", "gh"),
+        ("gh issue view", "gh"),
+        ("gh run list", "gh"),
+        ("glab mr view", "glab"),
+        ("glab ci", "glab"),
+        ("glab issue", "glab"),
+        ("cargo +nightly tree", "cargo_tree"),
+        ("cargo +stable tree", "cargo_tree"),
+        ("cargo --manifest-path Cargo.toml tree", "cargo_tree"),
+        ("cargo --manifest-path Cargo.toml test", "cargo"),
+        ("cargo --config net.offline=true tree", "cargo_tree"),
+        ("cargo --target-dir /tmp/t tree", "cargo_tree"),
+        ("cargo -Zunstable-options tree", "cargo_tree"),
+        ("go -C ./app test ./...", "go"),
+        ("go -C ./app build", "go"),
+        ("go -C=./app test", "go"),
+        ("poetry -C /tmp install", "py_install"),
+        ("poetry --directory /tmp install", "py_install"),
+        ("pip --python /usr/bin/python3 install foo", "py_install"),
+        ("pip --cache-dir /tmp install foo", "py_install"),
+        ("uv --directory /tmp pip install foo", "py_install"),
+        ("uv --project /tmp sync", "py_install"),
+        ("gh -R owner/repo pr view", "gh"),
+        ("gh --repo owner/repo pr checks", "gh"),
+        ("gh --repo=owner/repo pr view", "gh"),
+        ("gh --hostname ghe.example pr view", "gh"),
+        ("glab -R group/proj mr view", "glab"),
+        ("glab --repo group/proj ci", "glab"),
+        ("glab --repo=group/proj issue", "glab"),
+        ("gh --repo owner/repo auth status", "passthrough"),
+        ("glab --repo group/proj auth status", "passthrough"),
+        ("kubectl -n prod version", "passthrough"),
+        ("pip --python /usr/bin/python3 list", "passthrough"),
+        ("poetry -C /tmp add foo", "passthrough"),
+        ("cargo --config net.offline=true add foo", "passthrough"),
+        ("go -C ./app run .", "passthrough"),
+    ];
+    for (cmd, want) in cases {
+        assert_cmd_compactor(cmd, want);
+    }
+}
+
+#[test]
+fn new_compactor_listing_and_misc_matches() {
+    let cases = [
+        ("curl https://example.com", "curl"),
+        ("wget https://example.com", "wget"),
+        ("df -h", "df"),
+        ("du -sh .", "du"),
+        ("kubectl get pods", "kubectl"),
+        ("kubectl logs pod", "kubectl"),
+        ("kubectl describe pod web", "kubectl"),
+        ("pnpm list", "pkg_list"),
+        ("pnpm ls", "pkg_list"),
+        ("pnpm outdated", "pkg_list"),
+        ("npm list", "pkg_list"),
+        ("npm ls", "pkg_list"),
+        ("npm outdated", "pkg_list"),
+        ("yarn list", "pkg_list"),
+        ("yarn ls", "pkg_list"),
+        ("yarn outdated", "pkg_list"),
+        ("pnpm --filter app list", "pkg_list"),
+        ("pnpm -C ./app list", "pkg_list"),
+        ("pnpm --dir ./app list", "pkg_list"),
+        ("pnpm -F app test", "js_test"),
+        ("pnpm --depth 1 list", "pkg_list"),
+        ("pnpm --workspace-concurrency 2 list", "pkg_list"),
+        ("npm --prefix ./app list", "pkg_list"),
+        ("npm --depth 0 list", "pkg_list"),
+        ("npm -w app list", "pkg_list"),
+        ("npm --registry https://registry.npmjs.org list", "pkg_list"),
+        ("npm --cache /tmp/npm list", "pkg_list"),
+        ("npm --omit dev list", "pkg_list"),
+        ("npm --userconfig /tmp/npmrc list", "pkg_list"),
+        ("yarn --cwd ./app list", "pkg_list"),
+        ("yarn --modules-folder /tmp/node_modules list", "pkg_list"),
+        ("bun --cwd ./app test", "js_test"),
+        ("bun --config ./bunfig.toml install", "js_install"),
+        ("bun -c ./bunfig.toml run build", "js_build"),
+        ("npm --prefix ./app test", "js_test"),
+        ("pnpm --filter app test", "js_test"),
+        ("yarn --cwd ./app test", "js_test"),
+        ("npm --prefix ./app run build", "js_build"),
+        ("pnpm -C ./app build", "js_build"),
+        ("npm --prefix ./app install", "js_install"),
+        ("pnpm --filter app install", "js_install"),
+        ("pnpm -w list", "pkg_list"),
+        ("npm --prefix ./app run lint", "passthrough"),
+        ("pnpm -C ./app run lint", "passthrough"),
+        ("yarn --cwd ./app run lint", "passthrough"),
+        ("bun --cwd ./app run lint", "passthrough"),
+        ("mix --cd /tmp compile", "mix"),
+        ("mix --erl '-extra' test", "mix"),
+        ("mix --sname node --cookie secret test", "mix"),
+        ("mix -e '1+1' compile", "mix"),
+        ("mix deps.get", "passthrough"),
+        ("diff a b", "diff"),
+        ("wc -l file", "wc"),
+        ("ast-grep scan", "ast_grep"),
+        ("playwright test", "playwright"),
+        ("phpunit", "php_test"),
+        ("pest", "php_test"),
+        ("rspec", "rspec"),
+        ("ctest", "ctest"),
+        ("tox", "tox"),
+    ];
+    for (cmd, want) in cases {
+        assert_cmd_compactor(cmd, want);
+    }
+}
+
+#[test]
+fn new_compactor_php_and_docker_systemctl_matches() {
+    let cases = [
+        ("vendor/bin/phpunit", "php_test"),
+        ("./vendor/bin/phpunit", "php_test"),
+        ("php vendor/bin/phpunit", "php_test"),
+        ("php bin/phpunit", "php_test"),
+        ("php -d memory_limit=1G vendor/bin/phpunit", "php_test"),
+        ("php -dmemory_limit=1G vendor/bin/pest", "php_test"),
+        ("php -c php.ini vendor/bin/phpunit", "php_test"),
+        ("php8.3 vendor/bin/pest", "php_test"),
+        ("php8 vendor/bin/phpunit", "php_test"),
+        ("php -f vendor/bin/phpunit", "php_test"),
+        ("php artisan test", "passthrough"),
+        ("php -r 'echo 1;'", "passthrough"),
+        ("php -r 'echo 1;' vendor/bin/phpunit", "passthrough"),
+        ("php -B 'echo 1;' vendor/bin/phpunit", "passthrough"),
+        ("php -rfoo vendor/bin/pest", "passthrough"),
+        ("php vendor/bin/phpstan", "passthrough"),
+        ("docker -H unix:///var/run/docker.sock build", "docker"),
+        ("docker --host=unix:///var/run/docker.sock ps", "docker"),
+        ("docker -Hunix:///var/run/docker.sock ps", "docker"),
+        ("docker --host unix:///var/run/docker.sock build", "docker"),
+        ("docker --context remote ps", "docker"),
+        ("docker --config /tmp/docker ps", "docker"),
+        ("podman --url unix:///run/podman/podman.sock ps", "docker"),
+        ("podman compose -f compose.yml ps", "docker"),
+        ("docker -H unix:///var/run/docker.sock compose ps", "docker"),
+        (
+            "docker --host=unix:///var/run/docker.sock compose -f docker-compose.yml ps",
+            "docker",
+        ),
+        ("docker compose -f docker-compose.yml ps", "docker"),
+        ("docker-compose -f docker-compose.yml ps", "docker"),
+        ("systemctl -H user@host status ssh", "systemctl"),
+        ("systemctl --host user@host status ssh", "systemctl"),
+        ("systemctl -M mymachine status ssh", "systemctl"),
+        ("systemctl --machine mymachine list-units", "systemctl"),
+        ("systemctl -t service status ssh", "systemctl"),
+        ("systemctl --type=service status ssh", "systemctl"),
+        ("systemctl --state=running list-units", "systemctl"),
+        ("systemctl -p MainPID status ssh", "systemctl"),
+        ("docker build .", "docker"),
+        ("docker ps", "docker"),
+        ("docker compose ps", "docker"),
+        ("systemctl status", "systemctl"),
+        ("systemctl --user status", "systemctl"),
+        (
+            "docker -H unix:///var/run/docker.sock run --rm alpine",
+            "passthrough",
+        ),
+        ("docker compose -f compose.yml up", "passthrough"),
+        ("systemctl -H user@host restart ssh", "passthrough"),
+    ];
+    for (cmd, want) in cases {
+        assert_cmd_compactor(cmd, want);
+    }
+}
+
+#[test]
+fn new_compactor_playwright_matches() {
+    let cases = [
+        ("cat playwright", "passthrough"),
+        ("echo playwright", "passthrough"),
+        ("cat playwright.config.ts", "passthrough"),
+        ("npx playwright test", "playwright"),
+        ("playwright test", "playwright"),
+        ("playwright -c playwright.config.ts test", "playwright"),
+        (
+            "playwright --config playwright.config.ts test",
+            "playwright",
+        ),
+        (
+            "playwright --config=playwright.config.ts test",
+            "playwright",
+        ),
+        ("playwright -c=playwright.config.ts test", "playwright"),
+        ("playwright -cplaywright.config.ts test", "playwright"),
+        ("playwright test --project chromium", "playwright"),
+        ("npx playwright test --headed", "playwright"),
+        ("playwright install", "passthrough"),
+        ("playwright codegen", "passthrough"),
+        ("playwright show-report", "passthrough"),
+        ("playwright -c playwright.config.ts install", "passthrough"),
+    ];
+    for (cmd, want) in cases {
+        assert_cmd_compactor(cmd, want);
+    }
+}
+
+#[test]
+fn lint_compactor_matches_and_implicit_commands() {
+    let cases = [
+        ("ruff check", "lint"),
+        ("ruff check src", "lint"),
+        ("ruff --config pyproject.toml check", "lint"),
+        ("ruff --config=pyproject.toml check src", "lint"),
+        ("ruff src", "lint"),
+        ("python -m ruff check", "lint"),
+        ("uv run ruff check", "lint"),
+        ("ruff format src", "passthrough"),
+        ("ruff format src/check", "passthrough"),
+        ("ruff rule F401", "passthrough"),
+        ("ruff --config check format src", "passthrough"),
+        ("ruff --config check", "lint"),
+        ("golangci-lint run", "lint"),
+        ("golangci-lint --config .golangci.yml run", "lint"),
+        ("golangci-lint -c .golangci.yml run", "lint"),
+        ("golangci-lint --color never run ./...", "lint"),
+        ("golangci-lint ./...", "lint"),
+        ("golangci-lint version", "passthrough"),
+        ("golangci-lint linters", "passthrough"),
+        ("golangci-lint cache clean", "passthrough"),
+        ("golangci-lint fmt", "passthrough"),
+        ("ruff --version", "passthrough"),
+        ("ruff check --help", "passthrough"),
+        ("ruff check -h", "passthrough"),
+        ("mypy --version", "passthrough"),
+        ("eslint -h", "passthrough"),
+        ("eslint --version", "passthrough"),
+        ("biome --version", "passthrough"),
+        ("golangci-lint --version", "passthrough"),
+        ("mypy src", "lint"),
+        ("eslint src", "lint"),
+        ("biome check src", "lint"),
+    ];
+    for (cmd, want) in cases {
+        assert_cmd_compactor(cmd, want);
+    }
+}
+
+#[test]
+fn wrapper_launchers_match_inner_command() {
+    let cases = [
+        ("timeout 20 mvn test", "mvn"),
+        ("timeout 10s cargo test", "cargo"),
+        ("timeout -k 5 20 pytest", "pytest"),
+        ("timeout --signal=TERM 5s cargo test", "cargo"),
+        ("timeout -- 20 mvn test", "mvn"),
+        ("gtimeout 20 go test ./...", "go"),
+        ("sudo -n mvn test", "mvn"),
+        ("sudo -u root cargo test", "cargo"),
+        ("sudo -E --preserve-env=FOO mvn test", "mvn"),
+        ("sudo --chdir /tmp -u root pytest", "pytest"),
+        ("env FOO=1 pytest", "pytest"),
+        ("env -u FOO -C /tmp mvn test", "mvn"),
+        ("env -i FOO=1 cargo test", "cargo"),
+        ("timeout 20 sudo -u root env FOO=1 mvn test", "mvn"),
+        ("timeout 20", "passthrough"),
+        ("timeout --", "passthrough"),
+        ("sudo -l", "passthrough"),
+        ("env", "passthrough"),
+    ];
+    for (cmd, want) in cases {
+        assert_cmd_compactor(cmd, want);
+    }
+}
+
+#[test]
+fn new_compactor_build_tools_and_subcommand_filters() {
+    let cases = [
+        ("dotnet build", "dotnet"),
+        ("dotnet test", "dotnet"),
+        ("dotnet restore", "dotnet"),
+        ("cmake --build build", "native_build"),
+        ("ninja", "native_build"),
+        ("prettier --check .", "prettier"),
+        ("prisma generate", "prisma"),
+        ("tasklist", "tasklist"),
+        ("sbt test", "sbt"),
+        ("mix compile", "mix"),
+        ("mix test", "mix"),
+        ("dotnet --verbosity quiet build", "dotnet"),
+        ("dotnet -v quiet test", "dotnet"),
+        ("dotnet -c Release build", "dotnet"),
+        ("dotnet --configuration Release test", "dotnet"),
+        ("dotnet --framework net8.0 restore", "dotnet"),
+        ("dotnet -p:Foo=Bar build", "dotnet"),
+        ("dotnet -cRelease test", "dotnet"),
+        ("dotnet --verbosity quiet run", "passthrough"),
+        ("gh auth status", "passthrough"),
+        ("glab auth status", "passthrough"),
+        ("kubectl version", "passthrough"),
+        ("dotnet run", "passthrough"),
+        ("mix deps.get", "passthrough"),
+        ("cmake -S . -B build", "passthrough"),
+        ("pnpm remove foo", "passthrough"),
+    ];
+    for (cmd, want) in cases {
+        assert_cmd_compactor(cmd, want);
+    }
+
+    let pass_raw = "noise line\nPassed! - total: 2\n";
+    let res = compact_at(2, "dotnet --configuration Release test", pass_raw);
+    assert_eq!(res.compactor_name, "dotnet");
+    assert!(res.changed, "{}", res.output);
+    assert!(res.output.contains("Passed!"), "{}", res.output);
+    assert!(!res.output.contains("noise line"), "{}", res.output);
+
+    let build_raw = "noise line\nsrc/App.cs:1:2: error CS1002\n";
+    let res = compact_at(2, "dotnet -c Release build", build_raw);
+    assert_eq!(res.compactor_name, "dotnet");
+    assert!(res.changed, "{}", res.output);
+    assert!(res.output.contains("error CS1002"), "{}", res.output);
+    assert!(!res.output.contains("noise line"), "{}", res.output);
+    let res = compact_at(2, "dotnet --framework net8.0 restore", build_raw);
+    assert_eq!(res.compactor_name, "dotnet");
+    assert!(res.changed, "{}", res.output);
+    assert!(res.output.contains("error CS1002"), "{}", res.output);
+}
+
+#[test]
+fn first_command_boundary_cases() {
+    let argv = |parts: &[&str]| -> Vec<String> { parts.iter().map(|s| s.to_string()).collect() };
+    assert_eq!(
+        first_command(&argv(&["gh", "--", "pr", "view"]), &[]),
+        Some("pr")
+    );
+    assert_eq!(
+        first_command(
+            &argv(&["gh", "--repo=owner/repo", "pr", "view"]),
+            &["--repo"]
+        ),
+        Some("pr")
+    );
+    assert_eq!(
+        first_command(&argv(&["gh", "-Rowner/repo", "pr", "view"]), &["-R"]),
+        Some("pr")
+    );
+    assert_eq!(
+        first_command(&argv(&["kubectl", "-nprod", "get", "pods"]), &["-n"]),
+        Some("get")
+    );
+    assert_eq!(first_command(&argv(&["gh", "--repo"]), &["--repo"]), None);
+    assert_eq!(first_command(&argv(&["gh", "-R"]), &["-R"]), None);
+}
+
+#[test]
+fn lint_machine_outputs_and_text_formats() {
+    let raw = "noise line\nsrc/main.rs:1:1: error sample\n";
+    let machine_cmds = [
+        "ruff check --output-format json",
+        "ruff check --output-format=json-lines",
+        "ruff check --output-format=github",
+        "ruff check --output-format=gitlab",
+        "ruff check --output-format=sarif",
+        "ruff check --output-format=junit",
+        "eslint -f json",
+        "eslint -f json-with-metadata",
+        "eslint --format json",
+        "eslint --format=json",
+        "eslint --format junit",
+        "biome check --reporter json",
+        "biome --reporter=json",
+        "biome --reporter junit",
+        "biome --reporter sarif",
+        "biome --reporter gitlab",
+        "golangci-lint run --out-format json",
+        "golangci-lint run --out-format=json",
+        "golangci-lint run --out-format junit-xml",
+        "golangci-lint run --out-format checkstyle",
+        "golangci-lint run --out-format sarif",
+        "golangci-lint run --out-format code-climate",
+    ];
+    for cmd in machine_cmds {
+        let res = compact_at(2, cmd, raw);
+        assert_eq!(res.compactor_name, "lint", "cmd {}", cmd);
+        assert_eq!(res.output, raw, "cmd {}", cmd);
+        assert!(!res.changed, "cmd {}", cmd);
+    }
+    for cmd in [
+        "ruff check --output-format concise",
+        "eslint --format stylish",
+    ] {
+        let res = compact_at(2, cmd, raw);
+        assert_eq!(res.compactor_name, "lint", "cmd {}", cmd);
+        assert!(res.changed, "cmd {} out {}", cmd, res.output);
+        assert!(!res.output.contains("noise line"), "cmd {}", cmd);
+        assert!(
+            res.output.contains("src/main.rs:1:1: error sample"),
+            "cmd {} out {}",
+            cmd,
+            res.output
+        );
+    }
+}
+
+#[test]
+fn curl_strips_headers_and_respects_header_flags() {
+    let raw = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n\r\nhello body\n";
+    let res = compact_at(2, "curl https://example.com", raw);
+    assert_eq!(res.compactor_name, "curl");
+    assert_eq!(res.output, "hello body\n");
+    assert!(res.changed);
+
+    let plain = "plain response\n";
+    let res = compact_at(2, "curl https://example.com", plain);
+    assert_eq!(res.compactor_name, "curl");
+    assert_eq!(res.output, plain);
+    assert!(!res.changed);
+
+    for cmd in [
+        "curl -I https://example.com",
+        "curl -i https://example.com",
+        "curl --head https://example.com",
+        "curl --include https://example.com",
+        "curl -D - https://example.com",
+        "curl --dump-header=/tmp/h https://example.com",
+        "curl -v https://example.com",
+        "curl --verbose https://example.com",
+        "curl -sSi https://example.com",
+        "curl -sD - https://example.com",
+        "curl -iL https://example.com",
+    ] {
+        let res = compact_at(2, cmd, raw);
+        assert_eq!(res.compactor_name, "curl", "cmd {}", cmd);
+        assert_eq!(res.output, raw, "cmd {}", cmd);
+        assert!(!res.changed, "cmd {}", cmd);
+    }
+    for cmd in [
+        "curl -S https://example.com",
+        "curl -sS https://example.com",
+    ] {
+        let res = compact_at(2, cmd, raw);
+        assert_eq!(res.compactor_name, "curl", "cmd {}", cmd);
+        assert_eq!(res.output, "hello body\n", "cmd {}", cmd);
+        assert!(res.changed, "cmd {}", cmd);
+    }
+}
+
+#[test]
+fn wget_filters_progress_and_respects_server_response() {
+    let raw = concat!(
+        "Resolving example.com...\n",
+        "HTTP/1.1 200 OK\n",
+        "index.html 100%[====] 10K saved\n",
+        "file.zip 50%[==] 5K\n",
+        "saved 'index.html' [100]\n",
+        "ERROR 404: Not Found\n",
+    );
+    let res = compact_at(2, "wget https://example.com", raw);
+    assert_eq!(res.compactor_name, "wget");
+    assert_eq!(
+        res.output,
+        "HTTP/1.1 200 OK\nsaved 'index.html' [100]\nERROR 404: Not Found\n"
+    );
+    assert!(res.changed);
+
+    let plain = numbered_lines("plain", 25);
+    let res = compact_at(2, "wget https://example.com", &plain);
+    assert_eq!(res.compactor_name, "wget");
+    assert!(res.output.contains("plain 19"), "{}", res.output);
+    assert!(!res.output.contains("plain 20"), "{}", res.output);
+    assert!(res.output.contains("... +5 more lines"), "{}", res.output);
+
+    for cmd in [
+        "wget -S https://example.com",
+        "wget --server-response https://example.com",
+        "wget -qS https://example.com",
+    ] {
+        let res = compact_at(2, cmd, raw);
+        assert_eq!(res.compactor_name, "wget", "cmd {}", cmd);
+        assert_eq!(res.output, raw, "cmd {}", cmd);
+        assert!(!res.changed, "cmd {}", cmd);
+    }
+}
+
+#[test]
+fn gh_glab_prisma_cli_view_cleanup_and_json_passthrough() {
+    let raw = "\n────────\nrow one\n\n=====\nrow two\n";
+    for cmd in ["gh pr view 1", "glab mr view 1", "prisma generate"] {
+        let res = compact_at(2, cmd, raw);
+        assert_eq!(res.output, "row one\nrow two\n", "cmd {}", cmd);
+        assert!(res.changed, "cmd {}", cmd);
+    }
+    let only_separators = "\n---\n====\n\n";
+    for cmd in ["gh pr view 1", "glab mr view 1", "prisma generate"] {
+        let res = compact_at(2, cmd, only_separators);
+        assert_eq!(res.output, only_separators, "cmd {}", cmd);
+        assert!(!res.changed, "cmd {}", cmd);
+    }
+    let long = numbered_lines("row", 45);
+    for cmd in ["gh pr view 1", "glab mr view 1", "prisma generate"] {
+        let res = compact_at(2, cmd, &long);
+        assert_eq!(res.output.lines().count(), 41, "cmd {}", cmd);
+        assert!(res.output.contains("row 0"), "cmd {}", cmd);
+        assert!(res.output.contains("row 39"), "cmd {}", cmd);
+        assert!(!res.output.contains("row 40"), "cmd {}", cmd);
+        assert!(res.output.contains("... +5 more lines"), "cmd {}", cmd);
+    }
+
+    let json_cases = [
+        "gh pr view 1 --json",
+        "gh pr view 1 --json=title,body",
+        "gh pr view 1 --jq",
+        "gh pr view 1 --jq='.items'",
+        "glab mr view 1 --json=title",
+    ];
+    for cmd in json_cases {
+        let res = compact_at(2, cmd, raw);
+        assert_eq!(res.output, raw, "cmd {}", cmd);
+        assert!(!res.changed, "cmd {}", cmd);
+    }
+}
+
+#[test]
+fn kubectl_output_formats_and_caps() {
+    let mut table_raw = String::from("NAME READY STATUS\n");
+    for i in 0..40 {
+        table_raw.push_str(&format!("pod-{} 1/1 Running\n", i));
+    }
+    let machine_cmds = [
+        "kubectl get -o json",
+        "kubectl get -o yaml",
+        "kubectl get -o name",
+        "kubectl get -o jsonpath='{.items[*].metadata.name}'",
+        "kubectl get -o jsonpath-as-json=...",
+        "kubectl get -o jsonpath-file=...",
+        "kubectl get -o go-template=...",
+        "kubectl get -o custom-columns=...",
+        "kubectl get -ojson",
+        "kubectl get -o=json",
+        "kubectl get --output json",
+        "kubectl get --output=yaml",
+    ];
+    for cmd in machine_cmds {
+        let res = compact_at(2, cmd, &table_raw);
+        assert_eq!(res.compactor_name, "kubectl", "cmd {}", cmd);
+        assert_eq!(res.output, table_raw, "cmd {}", cmd);
+        assert!(!res.changed, "cmd {}", cmd);
+    }
+
+    let res = compact_at(2, "kubectl get json-parser -o wide", &table_raw);
+    assert_eq!(res.compactor_name, "kubectl");
+    assert!(
+        res.output.starts_with("NAME READY STATUS\n"),
+        "{}",
+        res.output
+    );
+    assert!(res.output.contains("pod-29 1/1 Running"), "{}", res.output);
+    assert!(!res.output.contains("pod-30 1/1 Running"), "{}", res.output);
+    assert!(res.output.contains("... +10 more rows"), "{}", res.output);
+
+    let logs_raw = numbered_lines("log line", 60);
+    let res = compact_at(2, "kubectl logs pod", &logs_raw);
+    assert_eq!(res.compactor_name, "kubectl");
+    assert!(
+        res.output.starts_with("... omitted 20 lines ...\n"),
+        "{}",
+        res.output
+    );
+    assert!(res.output.contains("log line 20"), "{}", res.output);
+    assert!(res.output.contains("log line 59"), "{}", res.output);
+    assert!(!res.output.contains("log line 19"), "{}", res.output);
+
+    let describe_raw = numbered_lines("describe line", 70);
+    let res = compact_at(2, "kubectl describe pod web", &describe_raw);
+    assert_eq!(res.compactor_name, "kubectl");
+    assert!(res.output.contains("describe line 59"), "{}", res.output);
+    assert!(!res.output.contains("describe line 60"), "{}", res.output);
+    assert!(res.output.contains("... +10 more lines"), "{}", res.output);
+
+    let res = compact_at(2, "kubectl -n kube-system get pods", &table_raw);
+    assert_eq!(res.compactor_name, "kubectl");
+    assert!(res.output.contains("... +10 more rows"), "{}", res.output);
+    let res = compact_at(2, "kubectl --namespace kube-system logs pod", &logs_raw);
+    assert_eq!(res.compactor_name, "kubectl");
+    assert!(
+        res.output.starts_with("... omitted 20 lines ...\n"),
+        "{}",
+        res.output
+    );
+    let res = compact_at(2, "kubectl --context prod describe pod web", &describe_raw);
+    assert_eq!(res.compactor_name, "kubectl");
+    assert!(res.output.contains("... +10 more lines"), "{}", res.output);
+    let res = compact_at(2, "kubectl -nprod get pods", &table_raw);
+    assert_eq!(res.compactor_name, "kubectl");
+    assert!(res.output.contains("... +10 more rows"), "{}", res.output);
+}
+
+#[test]
+fn listing_and_table_compactors_cap_rows_and_filter_blanks() {
+    let long = numbered_lines("entry padding", 45);
+    let du_long = numbered_lines("entry padding", 35);
+    let cases = [
+        ("cargo tree", "cargo_tree", long.as_str(), 45, 40, "crates"),
+        ("du -sh .", "du", du_long.as_str(), 35, 30, "paths"),
+        ("pnpm list", "pkg_list", long.as_str(), 45, 40, "packages"),
+        ("wc -l file", "wc", long.as_str(), 45, 40, "counts"),
+        (
+            "prettier --check .",
+            "prettier",
+            long.as_str(),
+            45,
+            40,
+            "files",
+        ),
+    ];
+    for (cmd, name, raw, total, cap, label) in cases {
+        let res = compact_at(2, cmd, raw);
+        assert_eq!(res.compactor_name, name, "cmd {}", cmd);
+        assert!(res.output.contains("entry padding 0"), "cmd {}", cmd);
+        assert!(
+            !res.output.contains(&format!("entry padding {}", total - 1)),
+            "cmd {}",
+            cmd
+        );
+        assert!(
+            res.output
+                .contains(&format!("... +{} more {}", total - cap, label)),
+            "cmd {} out {}",
+            cmd,
+            res.output
+        );
+        assert!(res.changed, "cmd {}", cmd);
+    }
+
+    let short = "\nline one\n\nline two\nline three\n";
+    for cmd in [
+        "cargo tree",
+        "du -sh .",
+        "pnpm list",
+        "wc -l file",
+        "prettier --check .",
+    ] {
+        let res = compact_at(2, cmd, short);
+        assert_eq!(res.output, short, "cmd {}", cmd);
+        assert!(!res.changed, "cmd {}", cmd);
+    }
+
+    let mut df_raw = String::from("H\n");
+    for i in 0..25 {
+        df_raw.push_str(&format!("dev{} 100 10 90 10% /mnt{}\n", i, i));
+    }
+    let res = compact_at(2, "df -h", &df_raw);
+    assert_eq!(res.compactor_name, "df");
+    assert!(res.output.starts_with("H\n"), "{}", res.output);
+    assert!(res.output.contains("dev19 "), "{}", res.output);
+    assert!(!res.output.contains("dev20 "), "{}", res.output);
+    assert!(
+        res.output.contains("... +5 more filesystems"),
+        "{}",
+        res.output
+    );
+
+    let mut tasklist_raw = String::from("Image PID Session\n");
+    for i in 0..35 {
+        tasklist_raw.push_str(&format!("proc{} {} Console\n", i, 1000 + i));
+    }
+    let res = compact_at(2, "tasklist", &tasklist_raw);
+    assert_eq!(res.compactor_name, "tasklist");
+    assert!(
+        res.output.starts_with("Image PID Session\n"),
+        "{}",
+        res.output
+    );
+    assert!(res.output.contains("proc29 "), "{}", res.output);
+    assert!(!res.output.contains("proc30 "), "{}", res.output);
+    assert!(
+        res.output.contains("... +5 more processes"),
+        "{}",
+        res.output
+    );
+}
+
+#[test]
+fn ast_grep_groups_diagnostics_and_json_passthrough() {
+    let mut raw = String::new();
+    for i in 1..=10 {
+        raw.push_str(&format!("src/f0.rs:{}: error e{}\n", i, i));
+    }
+    for f in 1..=21 {
+        raw.push_str(&format!("src/f{}.rs:1: error e\n", f));
+    }
+    let res = compact_at(2, "ast-grep scan", &raw);
+    assert_eq!(res.compactor_name, "ast_grep");
+    assert!(
+        res.output.contains("... +2 more diagnostics"),
+        "{}",
+        res.output
+    );
+    assert!(res.output.contains("src/f19.rs"), "{}", res.output);
+    assert!(!res.output.contains("src/f20.rs"), "{}", res.output);
+    assert!(!res.output.contains("src/f0.rs:9:"), "{}", res.output);
+    assert!(res.output.contains("... +2 more files"), "{}", res.output);
+
+    let messy = "noise line\nsrc/a.rs:1: error sample\n";
+    for cmd in [
+        "ast-grep scan --json",
+        "ast-grep scan --json=stream",
+        "ast-grep scan --json=compact",
+    ] {
+        let res = compact_at(2, cmd, messy);
+        assert_eq!(res.compactor_name, "ast_grep", "cmd {}", cmd);
+        assert_eq!(res.output, messy, "cmd {}", cmd);
+        assert!(!res.changed, "cmd {}", cmd);
+    }
+}
+
+#[test]
+fn fail_log_compactors_keep_failures_and_summary() {
+    let cases = [
+        ("playwright test", "playwright", "3 flaky tests"),
+        ("unittest", "unittest", "OK (5 tests)"),
+        ("phpunit", "php_test", "Tests: 5, OK."),
+        ("pest", "php_test", "Tests: 5, OK."),
+        ("rspec", "rspec", "5 examples, 0 pending"),
+        ("ctest", "ctest", "100% tests passed"),
+        ("tox", "tox", "congratulations"),
+        ("dotnet test", "dotnet", "Passed!  - Passed: 3"),
+        ("sbt test", "sbt", "success"),
+    ];
+    for (cmd, name, summary) in cases {
+        let mut raw = String::new();
+        for i in 0..15 {
+            raw.push_str(&format!("error: problem {}\n", i));
+            raw.push_str(&format!("warning: caution {}\n", i));
+        }
+        raw.push_str(summary);
+        raw.push('\n');
+        for i in 0..5 {
+            raw.push_str(&format!("FAILED item {}\n", i));
+        }
+        let res = compact_at(2, cmd, &raw);
+        assert_eq!(res.compactor_name, name, "cmd {}", cmd);
+        assert!(res.changed, "cmd {}", cmd);
+        assert!(res.output.contains("error: problem 0"), "cmd {}", cmd);
+        assert!(res.output.contains("warning: caution 0"), "cmd {}", cmd);
+        assert!(
+            res.output.contains(summary),
+            "cmd {} out {}",
+            cmd,
+            res.output
+        );
+        assert!(
+            res.output.contains("... +5 more failures"),
+            "cmd {} out {}",
+            cmd,
+            res.output
+        );
+        assert!(!res.output.contains("FAILED item 4"), "cmd {}", cmd);
+
+        let plain = "plain output line\nanother plain line\n";
+        let res = compact_at(2, cmd, plain);
+        assert_eq!(res.compactor_name, name, "cmd {}", cmd);
+        assert_eq!(res.output, plain, "cmd {}", cmd);
+        assert!(!res.changed, "cmd {}", cmd);
+    }
+}
+
+#[test]
+fn diagnostic_grouping_and_diagnostic_flags() {
+    let raw = concat!(
+        "src/a.cs:1:2: error a1\n",
+        "src/b.cs:1:1: error b1\n",
+        "src/a.cs:2:3: warning a2\n",
+        "src/b.cs:2:4: warning b2\n",
+        "noise line\n",
+    );
+    let expected = concat!(
+        "src/a.cs:1:2: error a1\n",
+        "src/a.cs:2:3: warning a2\n",
+        "src/b.cs:1:1: error b1\n",
+        "src/b.cs:2:4: warning b2\n",
+    );
+    for (cmd, name) in [
+        ("dotnet build", "dotnet"),
+        ("dotnet restore", "dotnet"),
+        ("cmake --build build", "native_build"),
+        ("ninja", "native_build"),
+        ("mix compile", "mix"),
+        ("mix test", "mix"),
+    ] {
+        let res = compact_at(2, cmd, raw);
+        assert_eq!(res.compactor_name, name, "cmd {}", cmd);
+        assert_eq!(res.output, expected, "cmd {}", cmd);
+        assert!(res.changed, "cmd {}", cmd);
+    }
+
+    let flags = [
+        "--debug",
+        "--verbose",
+        "--trace",
+        "-vv",
+        "-vvv",
+        "-X",
+        "-v -v",
+    ];
+    for (base, name) in [
+        ("dotnet build", "dotnet"),
+        ("dotnet restore", "dotnet"),
+        ("cmake --build build", "native_build"),
+        ("ninja", "native_build"),
+        ("mix compile", "mix"),
+        ("mix test", "mix"),
+    ] {
+        for flag in flags {
+            let cmd = format!("{} {}", base, flag);
+            let res = compact_at(2, &cmd, raw);
+            assert_eq!(res.compactor_name, name, "cmd {}", cmd);
+            assert_eq!(res.output, raw, "cmd {}", cmd);
+            assert!(!res.changed, "cmd {}", cmd);
+        }
+    }
+}
+
+fn diag_file_lines(files: usize) -> String {
+    let mut raw = String::new();
+    for i in 0..files {
+        raw.push_str(&format!("a{}.x:1:e\n", i));
+    }
+    raw
+}
+
+fn numbered_fail_lines(n: usize) -> String {
+    let mut raw = String::new();
+    for i in 0..n {
+        raw.push_str(&format!("FAIL{}\n", i));
+    }
+    raw
+}
+
+#[test]
+fn new_compactors_keep_empty_input_and_never_expand() {
+    let empty_cases = [
+        ("cargo tree", "cargo_tree"),
+        ("gh pr checks", "gh"),
+        ("glab mr view", "glab"),
+        ("curl https://example.com", "curl"),
+        ("wget https://example.com", "wget"),
+        ("df -h", "df"),
+        ("du -sh .", "du"),
+        ("kubectl get pods", "kubectl"),
+        ("kubectl logs pod", "kubectl"),
+        ("kubectl describe pod web", "kubectl"),
+        ("pnpm list", "pkg_list"),
+        ("diff a b", "diff"),
+        ("wc -l file", "wc"),
+        ("ast-grep scan", "ast_grep"),
+        ("playwright test", "playwright"),
+        ("unittest", "unittest"),
+        ("phpunit", "php_test"),
+        ("pest", "php_test"),
+        ("rspec", "rspec"),
+        ("ctest", "ctest"),
+        ("tox", "tox"),
+        ("dotnet build", "dotnet"),
+        ("dotnet test", "dotnet"),
+        ("cmake --build build", "native_build"),
+        ("ninja", "native_build"),
+        ("prettier --check .", "prettier"),
+        ("prisma generate", "prisma"),
+        ("tasklist", "tasklist"),
+        ("sbt test", "sbt"),
+        ("mix compile", "mix"),
+        ("mix test", "mix"),
+        ("docker build .", "docker"),
+        ("docker ps", "docker"),
+        ("systemctl status", "systemctl"),
+        ("ruff check src", "lint"),
+        ("golangci-lint run", "lint"),
+        ("python -m ruff check", "lint"),
+        ("poetry run pytest", "pytest"),
+        ("poetry install", "py_install"),
+        ("uv pip install foo", "py_install"),
+        ("python -m unittest", "unittest"),
+        ("npm install", "js_install"),
+        ("npm test", "js_test"),
+        ("npm run build", "js_build"),
+        ("cargo test", "cargo"),
+        ("go test ./...", "go"),
+        ("pytest", "pytest"),
+    ];
+    for (cmd, name) in empty_cases {
+        let res = compact_at(2, cmd, "");
+        assert_eq!(res.compactor_name, name, "cmd {}", cmd);
+        assert_eq!(res.output, "", "cmd {}", cmd);
+        assert!(!res.changed, "cmd {}", cmd);
+    }
+
+    let header_table = |rows: usize| -> String {
+        let mut s = String::from("H\n");
+        s.push_str(&tiny_alternating_lines(rows));
+        s
+    };
+    let tiny41 = tiny_alternating_lines(41);
+    let tiny31 = tiny_alternating_lines(31);
+    let tiny61 = tiny_alternating_lines(61);
+    let tiny21 = tiny_alternating_lines(21);
+    let diag31 = diag_file_lines(31);
+    let diag21 = diag_file_lines(21);
+    let fails31 = numbered_fail_lines(31);
+    let table_df = header_table(21);
+    let table_task = header_table(31);
+    let table_kubectl = header_table(31);
+    let table_docker = header_table(31);
+    let expansion_cases: Vec<(&str, &str, &str)> = vec![
+        ("cargo tree", "cargo_tree", tiny41.as_str()),
+        ("du -sh .", "du", tiny31.as_str()),
+        ("wc -l file", "wc", tiny41.as_str()),
+        ("prettier --check .", "prettier", tiny41.as_str()),
+        ("pnpm list", "pkg_list", tiny41.as_str()),
+        ("gh pr view 1", "gh", tiny41.as_str()),
+        ("glab mr view 1", "glab", tiny41.as_str()),
+        ("prisma generate", "prisma", tiny41.as_str()),
+        ("wget https://example.com", "wget", tiny21.as_str()),
+        ("kubectl logs pod", "kubectl", tiny41.as_str()),
+        ("kubectl describe pod web", "kubectl", tiny61.as_str()),
+        ("kubectl get pods", "kubectl", table_kubectl.as_str()),
+        ("df -h", "df", table_df.as_str()),
+        ("tasklist", "tasklist", table_task.as_str()),
+        ("systemctl status", "systemctl", tiny41.as_str()),
+        ("docker ps", "docker", table_docker.as_str()),
+        ("journalctl", "journalctl", tiny41.as_str()),
+        ("tail -n 1 /var/log/app.log", "log_tail", tiny41.as_str()),
+        ("ast-grep scan", "ast_grep", diag21.as_str()),
+        ("ruff check src", "lint", diag31.as_str()),
+        ("dotnet build", "dotnet", diag21.as_str()),
+        ("dotnet restore", "dotnet", diag21.as_str()),
+        ("cmake --build build", "native_build", diag21.as_str()),
+        ("ninja", "native_build", diag21.as_str()),
+        ("mix compile", "mix", diag21.as_str()),
+        ("mix test", "mix", diag21.as_str()),
+        ("playwright test", "playwright", fails31.as_str()),
+        ("unittest", "unittest", fails31.as_str()),
+        ("phpunit", "php_test", fails31.as_str()),
+        ("pest", "php_test", fails31.as_str()),
+        ("rspec", "rspec", fails31.as_str()),
+        ("ctest", "ctest", fails31.as_str()),
+        ("tox", "tox", fails31.as_str()),
+        ("dotnet test", "dotnet", fails31.as_str()),
+        ("sbt test", "sbt", fails31.as_str()),
+    ];
+    for (cmd, name, raw) in expansion_cases {
+        let res = compact_at(2, cmd, raw);
+        assert_eq!(res.compactor_name, name, "cmd {}", cmd);
+        assert_eq!(res.output, raw, "cmd {}", cmd);
+        assert!(!res.changed, "cmd {}", cmd);
+    }
+}
+
+#[test]
+fn remaining_compactor_diagnostic_flags_passthrough() {
+    let raw = concat!(
+        "\x1b[31mnoise line\x1b[0m\n",
+        "noise duplicate\n",
+        "noise duplicate\n",
+        "src/app.rs:10:5: error sample\n",
+        "warning: caution\n",
+        "src/app.rs:11:2: warning sample\n",
+        "noise tail\n",
+    );
+    let bases = [
+        ("mvn test", "mvn"),
+        ("mvnd test", "mvnd"),
+        ("dotnet test", "dotnet"),
+        ("cargo test", "cargo"),
+        ("cargo build", "cargo"),
+        ("pytest", "pytest"),
+        ("python -m pytest", "pytest"),
+        ("./gradlew test", "gradle"),
+        ("go test ./...", "go"),
+        ("go build ./...", "go"),
+        ("npm test", "js_test"),
+        ("jest", "js_test"),
+        ("npm run build", "js_build"),
+        ("vite build", "js_build"),
+        ("ruff check src", "lint"),
+        ("eslint src", "lint"),
+        ("mypy src", "lint"),
+        ("biome check src", "lint"),
+        ("golangci-lint run", "lint"),
+    ];
+    let flags = [
+        "--debug",
+        "--verbose",
+        "--trace",
+        "-vv",
+        "-vvv",
+        "-X",
+        "-v -v",
+    ];
+    for (base, name) in bases {
+        let baseline = compact_at(2, base, raw);
+        assert_eq!(baseline.compactor_name, name, "base {}", base);
+        assert!(
+            baseline.changed,
+            "baseline did not compact: base {} out {}",
+            base, baseline.output
+        );
+        for flag in flags {
+            let cmd = format!("{} {}", base, flag);
+            let res = compact_at(2, &cmd, raw);
+            assert_eq!(res.compactor_name, name, "cmd {}", cmd);
+            assert_eq!(res.output, raw, "cmd {}", cmd);
+            assert!(!res.changed, "cmd {}", cmd);
+        }
+    }
+}
+
+#[test]
+fn go_test_drops_passing_lines_and_keeps_failures() {
+    let raw = concat!(
+        "ok  \texample.com/app\t0.123s\n",
+        "?   \texample.com/app/cmd\t[no test files]\n",
+        "=== RUN   TestBroken\n",
+        "--- PASS: TestOk (0.00s)\n",
+        "--- FAIL: TestBroken (0.00s)\n",
+        "    app_test.go:12: expected 2 got 3\n",
+        "panic: boom\n",
+        "FAIL\texample.com/app\t0.456s\n",
+        "PASS\n",
+        "ok  \texample.com/other\t0.010s\n",
+        "noise progress line\n",
+    );
+    let res = compact_at(2, "go test ./...", raw);
+    assert_eq!(res.compactor_name, "go");
+    assert!(res.changed, "output {}", res.output);
+    for kept in [
+        "--- FAIL: TestBroken",
+        "app_test.go:12:",
+        "panic: boom",
+        "FAIL\texample.com/app",
+    ] {
+        assert!(
+            res.output.contains(kept),
+            "missing {} in {}",
+            kept,
+            res.output
+        );
+    }
+    for dropped in [
+        "ok  \texample.com/app",
+        "?   \texample.com/app/cmd",
+        "=== RUN   TestBroken",
+        "--- PASS: TestOk",
+        "PASS\n",
+        "ok  \texample.com/other",
+        "noise progress line",
+    ] {
+        assert!(
+            !res.output.contains(dropped),
+            "unexpected {} in {}",
+            dropped,
+            res.output
+        );
+    }
+}
+
+#[test]
+fn go_test_all_passing_keeps_raw_output() {
+    let raw = "ok  \texample.com/app\t0.1s\n?   \texample.com/cmd\t[no test files]\n";
+    let res = compact_at(2, "go test ./...", raw);
+    assert_eq!(res.compactor_name, "go");
+    assert_eq!(res.output, raw);
+    assert!(!res.changed);
+}
+
+#[test]
+fn go_build_noise_only_keeps_raw_output() {
+    let raw = "noise line\nanother noise\n";
+    let res = compact_at(2, "go build ./...", raw);
+    assert_eq!(res.compactor_name, "go");
+    assert_eq!(res.output, raw);
+    assert!(!res.changed);
+}
+
+#[test]
+fn go_build_groups_diagnostics_and_drops_noise() {
+    let raw = concat!(
+        "src/a.go:1:2: error a1\n",
+        "src/b.go:1:1: error b1\n",
+        "src/a.go:2:3: warning a2\n",
+        "noise line\n",
+    );
+    let expected = concat!(
+        "src/a.go:1:2: error a1\n",
+        "src/a.go:2:3: warning a2\n",
+        "src/b.go:1:1: error b1\n",
+    );
+    let res = compact_at(2, "go build ./...", raw);
+    assert_eq!(res.compactor_name, "go");
+    assert_eq!(res.output, expected);
+    assert!(res.changed);
+    assert!(!res.output.contains("noise line"), "{}", res.output);
+}
+
+#[test]
+fn go_dash_c_build_uses_diagnostic_grouping() {
+    let raw = concat!(
+        "src/a.go:1:2: error a1\n",
+        "src/b.go:1:1: error b1\n",
+        "src/a.go:2:3: warning a2\n",
+        "noise line\n",
+    );
+    let expected = concat!(
+        "src/a.go:1:2: error a1\n",
+        "src/a.go:2:3: warning a2\n",
+        "src/b.go:1:1: error b1\n",
+    );
+    let res = compact_at(2, "go -C ./app build", raw);
+    assert_eq!(res.compactor_name, "go");
+    assert_eq!(res.output, expected);
+    assert!(!res.output.contains("noise line"), "{}", res.output);
+}
+
+#[test]
+fn go_dash_c_test_uses_failure_line_filtering() {
+    let raw = concat!(
+        "ok  \texample.com/app\t0.1s\n",
+        "--- FAIL: TestBroken (0.00s)\n",
+        "    app_test.go:12: expected 2 got 3\n",
+        "FAIL\texample.com/app\t0.2s\n",
+        "?   \texample.com/app/cmd\t[no test files]\n",
+    );
+    let res = compact_at(2, "go -C ./app test ./...", raw);
+    assert_eq!(res.compactor_name, "go");
+    assert!(
+        !res.output.contains("ok  \texample.com/app"),
+        "{}",
+        res.output
+    );
+    assert!(
+        !res.output.contains("?   \texample.com/app/cmd"),
+        "{}",
+        res.output
+    );
+    assert!(
+        res.output.contains("--- FAIL: TestBroken"),
+        "{}",
+        res.output
+    );
+    assert!(res.output.contains("app_test.go:12:"), "{}", res.output);
+    assert!(
+        res.output.contains("FAIL\texample.com/app"),
+        "{}",
+        res.output
+    );
+}
+
+#[test]
+fn cargo_manifest_path_test_uses_cargo_test_compaction() {
+    let raw = concat!(
+        "     Running unittests src/lib.rs (target/debug/deps/app-1234)\n",
+        "running 2 tests\n",
+        "test foo ... ok\n",
+        "test bar ... FAILED\n",
+        "\n",
+        "failures:\n",
+        "\n",
+        "---- bar stdout ----\n",
+        "thread 'bar' panicked at src/lib.rs:10:5:\n",
+        "assertion failed\n",
+        "\n",
+        "failures:\n",
+        "    bar\n",
+        "\n",
+        "test result: FAILED. 1 passed; 1 failed; 0 ignored\n",
+    );
+    let direct = compact_at(2, "cargo test", raw);
+    let manifest = compact_at(2, "cargo --manifest-path Cargo.toml test", raw);
+    assert_eq!(manifest.compactor_name, "cargo");
+    assert_eq!(manifest.output, direct.output);
+    let trailing = compact_at(2, "cargo test --manifest-path Cargo.toml", raw);
+    assert_eq!(trailing.compactor_name, "cargo");
+    assert_eq!(trailing.output, direct.output);
+    assert!(
+        !manifest.output.contains("test foo ... ok"),
+        "{}",
+        manifest.output
+    );
+    assert!(
+        manifest.output.contains("---- bar stdout ----"),
+        "{}",
+        manifest.output
+    );
+    assert!(
+        manifest.output.contains("test result: FAILED"),
+        "{}",
+        manifest.output
+    );
+
+    let passing = concat!(
+        "     Running unittests src/lib.rs (target/debug/deps/app-1234)\n",
+        "running 2 tests\n",
+        "test foo ... ok\n",
+        "test bar ... ok\n",
+        "\n",
+        "test result: ok. 2 passed; 0 failed; 0 ignored\n",
+    );
+    let res = compact_at(2, "cargo --manifest-path Cargo.toml test", passing);
+    assert_eq!(res.compactor_name, "cargo");
+    assert!(!res.output.contains("test foo ... ok"), "{}", res.output);
+    assert!(res.output.contains("test result: ok"), "{}", res.output);
+}
+
+fn git_log_with_file_stats() -> String {
+    let mut raw = String::new();
+    for i in 0..3 {
+        raw.push_str(&format!(
+            "commit abc{:05}\nAuthor: Alice <alice@example.com>\nDate:   Mon Jan 1 00:00:00 2024 +0000\n\n    feat: change {}\n\n src/file{:02}.rs | 2 +-\n src/file{:02}.rs | 4 ++--\n 2 files changed, 3 insertions(+), 3 deletions(-)\n\n",
+            i,
+            i,
+            i * 2,
+            i * 2 + 1
+        ));
+    }
+    raw
+}
+
+fn git_file_listing_lines(count: usize, style: &str) -> String {
+    let mut raw = String::new();
+    for i in 0..count {
+        match style {
+            "name-only" => raw.push_str(&format!("src/file{:02}.rs\n", i)),
+            "name-status" => raw.push_str(&format!("M\tsrc/file{:02}.rs\n", i)),
+            "numstat" => raw.push_str(&format!("1\t1\tsrc/file{:02}.rs\n", i)),
+            "stat" => raw.push_str(&format!(" src/file{:02}.rs | 2 +-\n", i)),
+            _ => unreachable!("style {}", style),
+        }
+    }
+    raw.push_str(&format!(
+        "{} files changed, {} insertions(+), {} deletions(-)\n",
+        count, count, count
+    ));
+    raw
+}
+
+#[test]
+fn git_log_listing_flags_keep_raw_at_level_two() {
+    let raw = git_log_with_file_stats();
+    assert!(raw.contains("src/file02.rs | 2 +-"));
+    assert!(raw.contains("2 files changed, 3 insertions(+), 3 deletions(-)"));
+
+    for flag in [
+        "--numstat",
+        "--shortstat",
+        "--summary",
+        "--raw",
+        "--dirstat",
+        "--compact-summary",
+        "--name-status",
+    ] {
+        let cmd = format!("git log {} -n 3", flag);
+        let res = compact_at(2, &cmd, &raw);
+        assert_eq!(res.compactor_name, "passthrough", "cmd {}", cmd);
+        assert_eq!(res.output, raw, "cmd {}", cmd);
+        assert!(!res.changed, "cmd {}", cmd);
+        assert!(
+            res.output.contains("src/file02.rs | 2 +-"),
+            "cmd {} dropped middle file stat: {}",
+            cmd,
+            res.output
+        );
+        assert!(
+            res.output
+                .contains("2 files changed, 3 insertions(+), 3 deletions(-)"),
+            "cmd {} dropped file count line: {}",
+            cmd,
+            res.output
+        );
+        assert!(
+            !res.output.lines().any(|l| l.contains("abc00000")
+                && l.contains("Alice")
+                && l.contains("feat: change 0")),
+            "cmd {} collapsed into single-line commits: {}",
+            cmd,
+            res.output
+        );
+    }
+}
+
+#[test]
+fn git_diff_numstat_long_listing_keeps_raw_at_level_two() {
+    let mut raw = String::new();
+    for i in 0..40 {
+        let path = format!("src/file{:02}.rs", i);
+        raw.push_str(&format!(
+            "diff --git a/{} b/{}\n1\t1\t{}\n--- a/{}\n+++ b/{}\n@@ -1 +1 @@\n-old\n+new\n",
+            path, path, path, path, path
+        ));
+    }
+    assert!(raw.lines().count() > 160);
+    assert!(raw.contains("src/file20.rs"));
+
+    let res = compact_at(2, "git diff --numstat", &raw);
+    assert_eq!(res.compactor_name, "passthrough");
+    assert_eq!(res.output, raw);
+    assert!(!res.changed);
+    assert!(!res.output.contains("more diff lines"), "{}", res.output);
+    assert!(!res.output.contains("more files"), "{}", res.output);
+    assert!(res.output.contains("1\t1\tsrc/file20.rs"), "{}", res.output);
+}
+
+#[test]
+fn git_diff_and_show_listing_flags_keep_raw_at_level_two() {
+    let raw = concat!(
+        "commit abc1234567890\n",
+        "Author: Alice <alice@example.com>\n",
+        "\n",
+        "    fix: rename files\n",
+        "\n",
+        "diff --git a/src/file00.rs b/src/file00.rs\n",
+        "M\tsrc/file00.rs\n",
+        "diff --git a/src/file25.rs b/src/file25.rs\n",
+        "M\tsrc/file25.rs\n",
+        "diff --git a/src/file49.rs b/src/file49.rs\n",
+        "M\tsrc/file49.rs\n",
+        " 3 files changed, 3 insertions(+), 3 deletions(-)\n",
+    );
+    for cmd in [
+        "git diff --name-status",
+        "git diff --shortstat",
+        "git diff --summary",
+        "git diff --raw",
+        "git diff --dirstat",
+        "git diff --compact-summary",
+        "git show --stat HEAD",
+        "git show --numstat HEAD",
+        "git show --shortstat HEAD",
+        "git show --summary HEAD",
+        "git show --raw HEAD",
+        "git show --dirstat HEAD",
+        "git show --compact-summary HEAD",
+    ] {
+        let res = compact_at(2, cmd, raw);
+        assert_eq!(res.compactor_name, "passthrough", "cmd {}", cmd);
+        assert_eq!(res.output, raw, "cmd {}", cmd);
+        assert!(!res.changed, "cmd {}", cmd);
+        assert!(res.output.contains("src/file25.rs"), "cmd {}", cmd);
+        assert!(
+            res.output.contains("3 files changed"),
+            "cmd {} dropped summary: {}",
+            cmd,
+            res.output
+        );
+    }
+}
+
+#[test]
+fn git_listing_long_lists_keep_middle_at_level_four() {
+    for (cmd, style) in [
+        ("git diff --name-only", "name-only"),
+        ("git diff --stat", "stat"),
+        ("git diff --name-status", "name-status"),
+        ("git diff --numstat", "numstat"),
+        ("git show --stat HEAD", "stat"),
+        ("git show --name-only HEAD", "name-only"),
+        ("git log --name-only", "name-only"),
+        ("git log --name-status", "name-status"),
+        ("git log --numstat", "numstat"),
+    ] {
+        let raw = git_file_listing_lines(60, style);
+        assert!(raw.contains("src/file30.rs"), "cmd {}", cmd);
+        let res = compact_at(4, cmd, &raw);
+        assert_eq!(res.compactor_name, "passthrough", "cmd {}", cmd);
+        assert_eq!(res.output, raw, "cmd {}", cmd);
+        assert!(!res.changed, "cmd {}", cmd);
+        assert!(
+            !res.output.contains("omitted"),
+            "cmd {} truncated raw listing: {}",
+            cmd,
+            res.output
+        );
+        assert!(
+            res.output.contains("src/file30.rs"),
+            "cmd {} dropped middle file: {}",
+            cmd,
+            res.output
+        );
+    }
+}
+
+#[test]
+fn git_log_stat_long_listing_keeps_all_stat_lines_at_level_four() {
+    let mut raw = String::from(
+        "commit abc1234567890\nAuthor: Alice <alice@example.com>\nDate:   Mon Jan 1 00:00:00 2024 +0000\n\n    feat: many files\n\n",
+    );
+    for i in 0..170 {
+        raw.push_str(&format!(" src/file{:03}.rs | 2 +-\n", i));
+    }
+    raw.push_str("170 files changed, 170 insertions(+), 170 deletions(-)\n");
+    assert!(raw.lines().count() > 160);
+
+    let res = compact_at(4, "git log --stat", &raw);
+    assert_eq!(res.compactor_name, "git_log");
+    assert_eq!(res.output, raw);
+    assert!(!res.changed);
+    assert_eq!(
+        res.output.lines().filter(|l| l.contains("| 2 +-")).count(),
+        170
+    );
+    assert!(res.output.contains("src/file085.rs | 2 +-"));
+    assert!(res
+        .output
+        .contains("170 files changed, 170 insertions(+), 170 deletions(-)"));
+    assert!(!res.output.contains("omitted"), "{}", res.output);
+    assert!(!res.output.contains("more diff lines"), "{}", res.output);
+}
+
+#[test]
+fn git_listing_flags_in_paths_still_use_original_compactors() {
+    let diff_raw = concat!(
+        "diff --git a/src/app.rs b/src/app.rs\n",
+        "index 1111111..2222222 100644\n",
+        "--- a/src/app.rs\n",
+        "+++ b/src/app.rs\n",
+        "@@ -1 +1 @@\n",
+        "-old\n",
+        "+new\n",
+    );
+    let mut full_log = String::new();
+    for i in 0..25 {
+        full_log.push_str(&format!(
+            "commit abc{:04}\nAuthor: Alice <alice@example.com>\nDate:   Mon Jan 1 00:00:00 2024 +0000\n\n    fix: change {}\n\n",
+            i, i
+        ));
+    }
+
+    for cmd in ["git log -- docs/numstat.md", "git log -- docs/dirstat.md"] {
+        let res = compact_at(2, cmd, &full_log);
+        assert_eq!(res.compactor_name, "git_log", "cmd {}", cmd);
+        assert!(res.changed, "cmd {}", cmd);
+        assert!(res.output.contains("... +5 more commits"), "cmd {}", cmd);
+        assert!(res.output.len() <= full_log.len(), "cmd {}", cmd);
+    }
+    for cmd in [
+        "git diff -- docs/numstat.md",
+        "git diff -- docs/compact-summary.md",
+    ] {
+        let res = compact_at(2, cmd, diff_raw);
+        assert_eq!(res.compactor_name, "git_diff", "cmd {}", cmd);
+        assert!(res.changed, "cmd {}", cmd);
+        assert!(!res.output.contains("diff --git"), "cmd {}", cmd);
+        assert!(res.output.contains("+new"), "cmd {}", cmd);
+    }
+    let res = compact_at(2, "git show HEAD -- docs/raw.md", diff_raw);
+    assert_eq!(res.compactor_name, "git_show");
+    assert!(res.changed);
+    assert!(!res.output.contains("diff --git"), "{}", res.output);
+    assert!(res.output.contains("+new"), "{}", res.output);
+}
+
+#[test]
+fn git_global_c_flag_listing_keeps_raw() {
+    let diff_raw = git_file_listing_lines(30, "name-status");
+    let log_raw = git_log_with_file_stats();
+    for (cmd, raw) in [
+        ("git diff --stat", diff_raw.as_str()),
+        ("git -C /repo diff --stat", diff_raw.as_str()),
+        ("git log --numstat", log_raw.as_str()),
+        ("git -C /repo log --numstat", log_raw.as_str()),
+    ] {
+        let res = compact_at(2, cmd, raw);
+        assert_eq!(res.compactor_name, "passthrough", "cmd {}", cmd);
+        assert_eq!(res.output, raw, "cmd {}", cmd);
+        assert!(!res.changed, "cmd {}", cmd);
+    }
+    assert_eq!(
+        compact_at(2, "git -C /repo diff --stat", &diff_raw).output,
+        compact_at(2, "git diff --stat", &diff_raw).output
+    );
+    assert_eq!(
+        compact_at(2, "git -C /repo log --numstat", &log_raw).output,
+        compact_at(2, "git log --numstat", &log_raw).output
+    );
+}
+
+#[test]
+fn cargo_test_x_still_compacts_and_verbose_passthrough() {
+    let raw = concat!(
+        "     Running unittests src/lib.rs (target/debug/deps/app-1234)\n",
+        "running 2 tests\n",
+        "test foo ... ok\n",
+        "test bar ... FAILED\n",
+        "\n",
+        "failures:\n",
+        "\n",
+        "---- bar stdout ----\n",
+        "thread 'bar' panicked at src/lib.rs:10:5:\n",
+        "assertion failed\n",
+        "\n",
+        "failures:\n",
+        "    bar\n",
+        "\n",
+        "test result: FAILED. 1 passed; 1 failed; 0 ignored\n",
+    );
+    let direct = compact_at(2, "cargo test", raw);
+    let res = compact_at(2, "cargo test -x", raw);
+    assert_eq!(res.compactor_name, "cargo");
+    assert!(res.changed, "{}", res.output);
+    assert_eq!(res.output, direct.output);
+    assert!(!res.output.contains("test foo ... ok"), "{}", res.output);
+    assert!(
+        res.output.contains("---- bar stdout ----"),
+        "{}",
+        res.output
+    );
+    assert!(res.output.contains("test result: FAILED"), "{}", res.output);
+    assert!(res.output.len() <= raw.len());
+
+    let verbose = compact_at(2, "cargo test -vv", raw);
+    assert_eq!(verbose.compactor_name, "cargo");
+    assert!(!verbose.changed);
+    assert_eq!(verbose.output, raw);
 }

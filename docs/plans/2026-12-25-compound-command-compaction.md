@@ -50,8 +50,8 @@ Codex CLI 常把多条命令用 `;` / `&&` / `||` / 换行拼成复合命令执�
 ## 当前状态与实现记录
 
 - 2026-12-25：新增 `src/compact/compound.rs` 完成命令分段解析与输出切分，`src/compact/registry.rs` 接入 `compound` 压缩流程
-- 2026-12-25：补充单元测试与端到端请求测试；`cargo test --all-targets` 全部通过（77 个单元测试 + 4 个 CLI 测试）
-- 文档：`README.md` 增加复合命令分段压缩说明；`docs/requirements-command-coverage.md` 标记该项已实现并更新透传约束
+- 2026-12-25：补充单元测试与端到端请求测试，覆盖见 `src/compact/tests.rs`、`src/compact/compound.rs`、`src/proxy/tests.rs`
+- 文档：`docs/guides/compactors.md` 说明复合命令分段压缩；`docs/requirements-command-coverage.md` 标记该项已实现并更新透传约束
 
 ---
 

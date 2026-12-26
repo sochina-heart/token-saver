@@ -19,13 +19,51 @@ echo "$OPENAI_BASE_URL"
 codex "整理这个仓库的目录结构"
 ```
 
+`env` 会同时导出 `OPENAI_BASE_URL` 和 `ANTHROPIC_BASE_URL`。当前保证的用法是 Codex CLI 走 OpenAI Responses API。
+
 ## 查看压缩效果
 
-每次处理完请求都会向 `~/.cache/token-saver/proxy.jsonl` 追加一行记录，可以直接用 `jq` 查看：
+安装后可以用短别名 `tks`，它和 `token-saver` 是同一个程序：
+
+```bash
+tks gain
+tks gain --history
+tks gain --daily
+tks gain --weekly
+tks gain --monthly
+tks gain --project
+tks gain --by-method
+tks gain --failures
+tks gain --format json
+tks gain --format csv
+```
+
+常用参数说明（完整列表见 `tks gain --help`）：
+
+| 参数 | 作用 |
+|---|---|
+| `-p`, `--project` | 只统计当前项目目录及其子目录 |
+| `-g`, `--graph` | 追加每日节省量的 ASCII 图 |
+| `-H`, `--history` | 显示最近 10 条命令历史 |
+| `-q`, `--quota` | 按订阅档位估算月度配额节省 |
+| `-t`, `--tier <TIER>` | 配额档位：`pro` / `5x` / `20x`，默认 `20x` |
+| `-d` / `-w` / `-m` / `-a` | 按日 / 周 / 月分别展示，或一次展示全部 |
+| `-f`, `--format <FORMAT>` | 输出格式：`text` / `json` / `csv`，默认 `text` |
+| `-F`, `--failures` | 显示透传（未压缩）的工具结果 |
+| `--by-method` / `--by-rule` / `--by-layer` | 按压缩器名（`compactor`）或工具名（`tool_name`）分组汇总 |
+| `--reset` | 清空 `proxy.jsonl`；非交互环境需同时传 `--yes` |
+| `--watch` | 终端里每 2 秒刷新；非终端自动退回静态文本视图 |
+| `--text` | 配合 `--watch` 强制静态文本视图 |
+
+`--recalls`、`--by-pipeline`、`--pipeline`、`--shadow` 属于 RTK 专属能力，传入时会明确报错退出。
+
+当轮请求带有工具结果，并且上游发送成功后，代理会向 `~/.cache/token-saver/proxy.jsonl` 追加一行记录。健康检查、没有工具结果的请求不会写入。`tks gain` 会汇总总节省量和各命令节省比例；token 数按字节数除以 4 估算，百分比是工具输出的字符比例。`tks gain --project` 只统计当前目录及其子目录里记下的请求。旧记录如果没有 `cwd`，不会进入项目范围；这时命令会说明这些记录不能计入 `--project`，而不是显示成完全没有日志。
+
+也可以继续用 `jq` 查看单次记录：
 
 ```bash
 tail -n 1 ~/.cache/token-saver/proxy.jsonl | jq \
-  '{path, turn_index, level, total_original_chars, total_compacted_chars, total_saving_pct, tool: .tool_results[0]}'
+  '{path, turn_index, level, cwd, total_original_chars, total_compacted_chars, total_saving_pct, tool: .tool_results[0]}'
 ```
 
 示例输出：
@@ -35,6 +73,7 @@ tail -n 1 ~/.cache/token-saver/proxy.jsonl | jq \
   "path": "/v1/responses",
   "turn_index": 1,
   "level": 2,
+  "cwd": "/work/proj",
   "total_original_chars": 277,
   "total_compacted_chars": 102,
   "total_saving_pct": 64,
@@ -50,13 +89,15 @@ tail -n 1 ~/.cache/token-saver/proxy.jsonl | jq \
 }
 ```
 
-调试转储用法见 [日志与调试](logging-debugging.md)。
+`cwd` 为空时，这一字段不会出现在 JSON 行里。调试转储用法见 [日志与调试](logging-debugging.md)。完整 `gain` 参数见 `tks gain --help`。
 
 ## 查看 CLI 帮助
 
 ```bash
 ./target/release/token-saver --help
 ./target/release/token-saver env --help
+./target/release/token-saver gain --help
+tks gain --help
 ./target/release/token-saver --version
 ```
 

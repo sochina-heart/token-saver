@@ -19,13 +19,16 @@ impl Compactor for GitLogCompactor {
         if !match_command(cmd, "git", "log") {
             return false;
         }
-        !is_name_listing(cmd)
+        !super::compact_git_listing::git_log_is_listing(cmd)
     }
 
     fn compact(&self, raw: &str, ctx: &Context) -> std::result::Result<String, String> {
         let raw = strip_ansi(raw);
         let cmd = extract_command_str(&ctx.tool_input);
         if has_patch_intent(cmd) {
+            if has_stat_intent(cmd) && !has_patch_flag(cmd) {
+                return Ok(raw);
+            }
             return GitDiffCompactor.compact(&raw, ctx);
         }
         if has_log_intent_flags(cmd) {
@@ -38,12 +41,16 @@ impl Compactor for GitLogCompactor {
     }
 }
 
-fn is_name_listing(cmd: &str) -> bool {
-    cmd.contains("--name-only") || cmd.contains("--name-status")
+fn has_stat_intent(cmd: &str) -> bool {
+    super::match_cmd::cmd_has_any_flag(cmd, &["--stat"])
+}
+
+fn has_patch_flag(cmd: &str) -> bool {
+    contains_flag(cmd, "-p") || contains_flag(cmd, "--patch")
 }
 
 fn has_patch_intent(cmd: &str) -> bool {
-    cmd.contains("--stat") || contains_flag(cmd, "-p") || contains_flag(cmd, "--patch")
+    has_stat_intent(cmd) || has_patch_flag(cmd)
 }
 
 fn log_cap(cmd: &str, ctx: &Context) -> usize {

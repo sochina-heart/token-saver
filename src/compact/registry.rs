@@ -1,3 +1,5 @@
+use super::compact_git_listing::git_listing_keeps_raw_output;
+use super::compact_git_status::git_status_keeps_raw_output;
 use super::level::{normalize_output, protects_file_body, truncate_unmatched, CompressionLevel};
 use super::*;
 
@@ -45,6 +47,31 @@ impl Registry {
             Box::new(DockerCompactor),
             Box::new(PsCompactor),
             Box::new(LogTailCompactor),
+            Box::new(CargoTreeCompactor),
+            Box::new(GhCompactor),
+            Box::new(GlabCompactor),
+            Box::new(CurlCompactor),
+            Box::new(WgetCompactor),
+            Box::new(DfCompactor),
+            Box::new(DuCompactor),
+            Box::new(KubectlCompactor),
+            Box::new(PnpmListCompactor),
+            Box::new(DiffCompactor),
+            Box::new(WcCompactor),
+            Box::new(AstGrepCompactor),
+            Box::new(PlaywrightCompactor),
+            Box::new(UnittestCompactor),
+            Box::new(PhpTestCompactor),
+            Box::new(RspecCompactor),
+            Box::new(CtestCompactor),
+            Box::new(ToxCompactor),
+            Box::new(DotnetCompactor),
+            Box::new(NativeBuildCompactor),
+            Box::new(PrettierCompactor),
+            Box::new(PrismaCompactor),
+            Box::new(TasklistCompactor),
+            Box::new(SbtCompactor),
+            Box::new(MixCompactor),
         ])
     }
 
@@ -162,7 +189,11 @@ impl Registry {
     }
 
     fn compact_unmatched(&self, tool_name: &str, tool_input: &ToolInput, raw: &str) -> Result {
-        if protects_file_body(tool_name, tool_input) {
+        if tool_name != "Bash"
+            || protects_file_body(tool_name, tool_input)
+            || git_status_keeps_raw_output(tool_name, tool_input)
+            || git_listing_keeps_raw_output(tool_name, tool_input)
+        {
             return passthrough(raw);
         }
 

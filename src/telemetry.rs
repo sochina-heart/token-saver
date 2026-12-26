@@ -20,17 +20,25 @@ pub struct ToolResult {
     pub saving_pct: i64,
     #[serde(rename = "compactor")]
     pub compactor: String,
-    #[serde(rename = "file_path", skip_serializing_if = "String::is_empty")]
+    #[serde(
+        rename = "file_path",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
     pub file_path: String,
-    #[serde(rename = "read_range", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        rename = "read_range",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub read_range: Option<ReadRange>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ReadRange {
-    #[serde(rename = "from", skip_serializing_if = "is_zero")]
+    #[serde(rename = "from", default, skip_serializing_if = "is_zero")]
     pub from: i64,
-    #[serde(rename = "to", skip_serializing_if = "is_zero")]
+    #[serde(rename = "to", default, skip_serializing_if = "is_zero")]
     pub to: i64,
 }
 
@@ -52,10 +60,12 @@ pub struct Entry {
     pub total_compacted: usize,
     #[serde(rename = "total_saving_pct")]
     pub total_saving_pct: i64,
-    #[serde(rename = "turn_index", skip_serializing_if = "is_zero_i64")]
+    #[serde(rename = "turn_index", default, skip_serializing_if = "is_zero_i64")]
     pub turn_index: i64,
     #[serde(rename = "level")]
     pub level: u8,
+    #[serde(rename = "cwd", default, skip_serializing_if = "String::is_empty")]
+    pub cwd: String,
 }
 
 fn is_zero_i64(v: &i64) -> bool {
@@ -70,13 +80,76 @@ struct Inner {
     file: Option<File>,
 }
 
-fn log_path() -> PathBuf {
+pub fn log_path() -> PathBuf {
     match std::env::var_os("HOME") {
         Some(home) if !home.is_empty() => PathBuf::from(home)
             .join(".cache")
             .join("token-saver")
             .join("proxy.jsonl"),
         _ => PathBuf::from(".cache/token-saver/proxy.jsonl"),
+    }
+}
+
+pub fn load_entries() -> Result<Vec<Entry>, String> {
+    let path = log_path();
+    let text = match std::fs::read_to_string(&path) {
+        Ok(v) => v,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(format!("cannot read {}: {}", path.display(), e)),
+    };
+    let mut entries = Vec::new();
+    for line in text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if let Ok(entry) = serde_json::from_str::<Entry>(line) {
+            entries.push(entry);
+        }
+    }
+    Ok(entries)
+}
+
+pub fn reset_log() -> Result<(), String> {
+    let path = log_path();
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)
+            .map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
+    }
+    std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .truncate(true)
+        .open(&path)
+        .map_err(|e| format!("cannot reset {}: {}", path.display(), e))?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entry_cwd_and_old_log_compatibility() {
+        let mut entry = Entry {
+            timestamp: 1,
+            path: "/v1/responses".to_string(),
+            cwd: "/repo".to_string(),
+            ..Entry::default()
+        };
+        let value = serde_json::to_value(&entry).unwrap();
+        assert_eq!(value["cwd"], "/repo");
+        entry.cwd.clear();
+        let value = serde_json::to_value(&entry).unwrap();
+        assert!(value.get("cwd").is_none());
+
+        let old = r#"{"ts":123,"path":"/v1/responses","tool_results":[{"tool_use_id":"a","tool_name":"Bash","input_summary":"git status","original_chars":400,"compacted_chars":100,"saving_pct":75,"compactor":"git_status"}],"total_original_chars":400,"total_compacted_chars":100,"total_saving_pct":75,"level":2}"#;
+        let parsed: Entry = serde_json::from_str(old).unwrap();
+        assert_eq!(parsed.cwd, "");
+        assert_eq!(parsed.turn_index, 0);
+        assert_eq!(parsed.tool_results.len(), 1);
+        assert_eq!(parsed.tool_results[0].file_path, "");
+        assert!(parsed.tool_results[0].read_range.is_none());
     }
 }
 
