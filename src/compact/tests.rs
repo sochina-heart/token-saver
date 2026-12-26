@@ -2287,13 +2287,13 @@ fn registry_command_coverage_matches() {
         ("mvnw.cmd verify", "mvn"),
         ("mvnd verify", "mvnd"),
         ("mvnd.cmd test", "mvnd"),
-        ("rtk mvn test", "mvn"),
-        ("rtk mvnd test", "mvnd"),
+        ("rtk mvn test", "passthrough"),
+        ("rtk mvnd test", "passthrough"),
         ("gradlew test", "gradle"),
         ("./gradlew build", "gradle"),
-        ("rtk gradlew test", "gradle"),
+        ("rtk gradlew test", "passthrough"),
         ("cargo test", "cargo"),
-        ("rtk cargo test", "cargo"),
+        ("rtk cargo test", "passthrough"),
         ("python -m pytest", "pytest"),
         ("python3 -m pytest", "pytest"),
         ("uv run pytest", "pytest"),
@@ -2315,6 +2315,56 @@ fn registry_command_coverage_matches() {
         assert_eq!(res.compactor_name, want, "cmd {}", cmd);
         assert!(res.output.len() <= raw.len(), "cmd {}", cmd);
     }
+}
+
+#[test]
+fn rtk_commands_pass_through_without_recompaction() {
+    let long_file: String = (0..120)
+        .map(|i| format!("fn line_{}() {{}}\n", i))
+        .collect();
+    let git_status = compound_git_status();
+    let ls = compound_ls();
+
+    for level in [2, 4] {
+        for cmd in [
+            "rtk read src/main.rs",
+            "FOO=1 rtk read src/main.rs",
+            "cd /repo && rtk read src/main.rs",
+            "/usr/bin/rtk read src/main.rs",
+        ] {
+            let res = compact_at(level, cmd, &long_file);
+            assert_eq!(
+                res.compactor_name, "passthrough",
+                "level {} cmd {}",
+                level, cmd
+            );
+            assert_eq!(res.output, long_file, "level {} cmd {}", level, cmd);
+            assert!(!res.changed, "level {} cmd {}", level, cmd);
+        }
+        for (cmd, raw) in [
+            ("rtk ls -la", ls.as_str()),
+            ("rtk git status", git_status.as_str()),
+            ("rtk git diff", "diff --git a/x b/x\n+new line\n"),
+        ] {
+            let res = compact_at(level, cmd, raw);
+            assert_eq!(
+                res.compactor_name, "passthrough",
+                "level {} cmd {}",
+                level, cmd
+            );
+            assert_eq!(res.output, raw, "level {} cmd {}", level, cmd);
+        }
+        let raw = format!("{}---\n{}", git_status, long_file);
+        let res = compact_at(level, "git status; echo ---; rtk read src/main.rs", &raw);
+        assert_eq!(res.compactor_name, "passthrough", "level {}", level);
+        assert_eq!(res.output, raw, "level {}", level);
+    }
+
+    let input = json!({"command": "rtk read src/main.rs"})
+        .as_object()
+        .unwrap()
+        .clone();
+    assert!(crate::compact::level::protects_file_body("Bash", &input));
 }
 
 #[test]
@@ -3278,6 +3328,10 @@ fn level_four_preserves_middle_errors_and_head_reads() {
     assert!(res.output.len() <= long_log.len());
 
     let res = compact_at(4, "head -n 40 src/main.rs", &long_log);
+    assert_eq!(res.compactor_name, "passthrough", "{}", res.output);
+    assert_eq!(res.output, long_log);
+
+    let res = compact_at(4, "rtk read src/main.rs", &long_log);
     assert_eq!(res.compactor_name, "passthrough", "{}", res.output);
     assert_eq!(res.output, long_log);
 }

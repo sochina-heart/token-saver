@@ -225,7 +225,8 @@ fn producer_reads_file(cmd: &str) -> bool {
         return false;
     }
     match strip_prog_path(&parts[i]) {
-        "cat" | "sed" | "nl" | "head" | "less" | "more" => true,
+        // `read` also covers `rtk read` after the rtk prefix is stripped above.
+        "cat" | "sed" | "nl" | "head" | "less" | "more" | "read" => true,
         "tail" => tail_reads_source(&parts[i + 1..]),
         _ => false,
     }

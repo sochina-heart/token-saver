@@ -90,6 +90,11 @@ impl Registry {
         if self.level.is_off() {
             return passthrough(raw);
         }
+        if tool_name == "Bash"
+            && super::compound::command_uses_rtk(&super::match_cmd::extract_command_str(tool_input))
+        {
+            return passthrough(raw);
+        }
 
         let ctx = Context {
             tool_name: tool_name.to_string(),

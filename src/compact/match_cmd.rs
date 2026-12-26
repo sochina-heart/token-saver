@@ -109,6 +109,26 @@ pub fn producer_command(cmd: &str) -> Option<String> {
     Some(cmd)
 }
 
+/// True when a command segment invokes `rtk` after `cd`/env prefixes.
+pub fn invokes_rtk(cmd: &str) -> bool {
+    let mut cur = cmd.trim().to_string();
+    loop {
+        let trimmed = cur.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        if let Some(rest) = strip_cd_prefix(trimmed) {
+            cur = rest;
+            continue;
+        }
+        let parts = strip_env_prefix(shell_split(trimmed));
+        return parts
+            .first()
+            .map(|p| program_name(p) == "rtk")
+            .unwrap_or(false);
+    }
+}
+
 pub fn program_name(prog: &str) -> String {
     let base = strip_prog_path(prog);
     let lower = base.to_ascii_lowercase();

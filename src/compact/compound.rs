@@ -1,4 +1,4 @@
-use super::match_cmd::{invocation_argv, program_name, shell_split};
+use super::match_cmd::{invocation_argv, invokes_rtk, program_name, shell_split};
 
 /// Parsed compound command split around `echo ---` / `echo ===` separators.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,6 +48,14 @@ pub fn parse_compound_command(cmd: &str) -> Option<CompoundPlan> {
         return None;
     }
     Some(CompoundPlan { commands, markers })
+}
+
+/// True when any top-level command segment invokes `rtk`.
+pub fn command_uses_rtk(cmd: &str) -> bool {
+    match split_top_level(cmd) {
+        Some(segments) => segments.iter().any(|s| invokes_rtk(&s.text)),
+        None => invokes_rtk(cmd),
+    }
 }
 
 pub fn split_compound_output(raw: &str, markers: &[String]) -> Option<CompoundOutput> {
