@@ -305,13 +305,9 @@ impl Proxy {
             return (body.to_vec(), Some(entry));
         }
 
-        if let Some(rewritten) = rewrite_tool_outputs(body, &patches) {
-            return (rewritten, Some(entry));
-        }
-
-        match serde_json::to_vec(&req) {
-            Ok(new_body) => (new_body, Some(entry)),
-            Err(_) => (body.to_vec(), Some(entry)),
+        match rewrite_tool_outputs(body, &patches) {
+            Some(rewritten) => (rewritten, Some(entry)),
+            None => (body.to_vec(), Some(entry)),
         }
     }
 
