@@ -23,7 +23,7 @@
 | [Codex zstd 请求体解码](plans/2026-12-26-codex-zstd-request-decoding.md) | 解码 Codex 0.180 的 zstd 压缩请求体后走压缩与日志链路 |
 | [Prompt cache 历史冻结与命中率指标](plans/2026-12-26-prompt-cache-freeze-and-hit-rate.md) | 只压新轮工具输出、旧历史字节冻结，并记录上游 prompt cache 命中率 |
 | [Prompt cache 改写阈值与会话熔断](plans/2026-12-26-prompt-cache-threshold-and-breaker.md) | 小收益不改写；缓存命中异常时会话级临时回退透传（无模型调用） |
-| [截断输出原文回取](plans/2026-12-26-recall-truncated-output.md) | 截断结果附 `tks recall <id>` 提示，本地保存并原样取回原文 |
+| [截断输出原文回取](plans/2026-12-26-recall-truncated-output.md) | 全量归档已压缩原文并记录 `recall_id`，`tks recall` 回取、`--purge` 清理、14 天过期与严格省略标记 |
 
 ## 发布
 
