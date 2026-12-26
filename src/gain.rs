@@ -1159,6 +1159,7 @@ mod tests {
             file_path: String::new(),
             read_range: None,
             recall_id: String::new(),
+            recall_error: String::new(),
         }
     }
 

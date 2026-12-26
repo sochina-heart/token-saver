@@ -38,6 +38,12 @@ pub struct ToolResult {
         skip_serializing_if = "String::is_empty"
     )]
     pub recall_id: String,
+    #[serde(
+        rename = "recall_error",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub recall_error: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -170,6 +176,7 @@ mod tests {
         assert_eq!(parsed.tool_results[0].file_path, "");
         assert!(parsed.tool_results[0].read_range.is_none());
         assert_eq!(parsed.tool_results[0].recall_id, "");
+        assert_eq!(parsed.tool_results[0].recall_error, "");
     }
 }
 

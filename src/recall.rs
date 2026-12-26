@@ -11,7 +11,21 @@ const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 const KEEP_TOTAL_BYTES: u64 = 48 * 1024 * 1024;
 const MAX_AGE_SECS: u64 = 14 * 24 * 60 * 60;
 
+#[cfg(test)]
+thread_local! {
+    static TEST_DIR_OVERRIDE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+pub fn set_test_dir(dir: Option<PathBuf>) -> Option<PathBuf> {
+    TEST_DIR_OVERRIDE.with(|slot| slot.replace(dir))
+}
+
 pub fn default_dir() -> PathBuf {
+    #[cfg(test)]
+    if let Some(dir) = TEST_DIR_OVERRIDE.with(|slot| slot.borrow().clone()) {
+        return dir;
+    }
     if let Ok(value) = std::env::var("TOKEN_SAVER_RECALL_DIR") {
         let trimmed = value.trim();
         if !trimmed.is_empty() {

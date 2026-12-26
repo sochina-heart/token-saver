@@ -861,7 +861,7 @@ fn recall_hint_is_added_only_for_truncated_output_with_saving_room() {
         "line\n".repeat(20),
         "line\n".repeat(20)
     );
-    let (got, archived_id) = archive_compaction(&raw, compacted.clone());
+    let (got, archived_id) = archive_compaction(&raw, compacted.clone()).unwrap();
     assert!(got.starts_with(&compacted));
     let id = got
         .split_once("tks recall ")
@@ -872,14 +872,14 @@ fn recall_hint_is_added_only_for_truncated_output_with_saving_room() {
     assert_eq!(crate::recall::load(id).unwrap(), raw);
 
     let plain = "compacted without marker".to_string();
-    let (plain_out, plain_id) = archive_compaction(&raw, plain.clone());
+    let (plain_out, plain_id) = archive_compaction(&raw, plain.clone()).unwrap();
     assert_eq!(plain_out, plain);
     assert_eq!(plain_id, crate::recall::content_id(&raw));
     assert_eq!(crate::recall::load(&plain_id).unwrap(), raw);
 
     let close = "... omitted 1 lines ...\nshort";
     let tiny_raw = format!("{}xxxxxxxxxx", close);
-    let (tiny_out, tiny_id) = archive_compaction(&tiny_raw, close.to_string());
+    let (tiny_out, tiny_id) = archive_compaction(&tiny_raw, close.to_string()).unwrap();
     assert_eq!(tiny_out, close);
     assert_eq!(tiny_id, crate::recall::content_id(&tiny_raw));
     assert_eq!(crate::recall::load(&tiny_id).unwrap(), tiny_raw);
@@ -938,6 +938,68 @@ fn passthrough_rewrite_has_no_recall_id() {
         .unwrap()
         .get("recall_id")
         .is_none());
+}
+
+#[test]
+fn archive_failure_falls_back_to_raw_and_records_error() {
+    let dir = temp_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let blocked = dir.join("blocked-as-archive-dir");
+    std::fs::write(&blocked, "not a directory").unwrap();
+    let previous = crate::recall::set_test_dir(Some(blocked));
+
+    let p = new_test_proxy("https://example.com");
+    let raw = git_status_output();
+    let body = build_responses_request_body(
+        "call_archive_fail",
+        "function_call",
+        "exec_command",
+        r#"{"cmd":"git status"}"#,
+        &raw,
+    );
+    let (out, entry) = p.process_request(&body, "POST", "/v1/responses", "application/json");
+    crate::recall::set_test_dir(previous);
+
+    assert_eq!(out, body);
+    let entry = entry.expect("entry");
+    let tr = &entry.tool_results[0];
+    assert_eq!(tr.compactor, "recall_failed");
+    assert_eq!(tr.original_chars, raw.len());
+    assert_eq!(tr.compacted_chars, raw.len());
+    assert_eq!(tr.saving_pct, 0);
+    assert!(tr.recall_id.is_empty());
+    assert!(!tr.recall_error.is_empty());
+    let json = serde_json::to_value(tr).unwrap();
+    assert!(json.get("recall_id").is_none());
+    assert_eq!(json["recall_error"], tr.recall_error);
+}
+
+#[test]
+fn archive_failure_in_anthropic_falls_back_to_raw() {
+    let dir = temp_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let blocked = dir.join("blocked-as-archive-dir");
+    std::fs::write(&blocked, "not a directory").unwrap();
+    let previous = crate::recall::set_test_dir(Some(blocked));
+
+    let p = new_test_proxy("https://example.com");
+    let raw = git_status_output();
+    let body = build_request_body(
+        "tu_archive_fail",
+        "Bash",
+        json!({"command": "git status"}),
+        &raw,
+    );
+    let (out, entry) = p.process_request(&body, "POST", "/v1/messages", "application/json");
+    crate::recall::set_test_dir(previous);
+
+    assert_eq!(out, body);
+    let entry = entry.expect("entry");
+    let tr = &entry.tool_results[0];
+    assert_eq!(tr.compactor, "recall_failed");
+    assert_eq!(tr.compacted_chars, raw.len());
+    assert!(tr.recall_id.is_empty());
+    assert!(!tr.recall_error.is_empty());
 }
 
 #[test]

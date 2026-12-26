@@ -25,6 +25,7 @@ use super::session::{request_cwd, turn_index};
 const MAX_REQUEST_BODY: usize = 32 * 1024 * 1024;
 const MIN_SAVED_CHARS: usize = 16;
 const BELOW_THRESHOLD_COMPACTOR: &str = "below_threshold";
+const RECALL_FAILED_COMPACTOR: &str = "recall_failed";
 
 pub const ANTHROPIC_API: &str = "https://api.anthropic.com";
 pub const OPENAI_API: &str = "https://api.openai.com";
@@ -420,29 +421,33 @@ impl Proxy {
             }
             let result = self.cfg.registry.compact(&tu.name, &tu.input, &raw);
             let worth = result.changed && savings_reach_threshold(raw.len(), result.output.len());
-            let final_out;
-            let compactor;
-            let recall_id;
-            if worth {
-                let (archived_out, id) = archive_compaction(&raw, result.output.clone());
-                final_out = archived_out;
-                recall_id = id;
-                set_text_content(b, &final_out);
-                patches.push(OutputPatch {
-                    id: tool_use_id.clone(),
-                    kind: OutputKind::Anthropic,
-                    new_text: final_out.clone(),
-                });
-                modified = true;
-                compactor = result.compactor_name.as_str();
+            let mut final_out = raw.clone();
+            let mut compactor = if result.changed {
+                BELOW_THRESHOLD_COMPACTOR
             } else {
-                final_out = raw.clone();
-                recall_id = String::new();
-                compactor = if result.changed {
-                    BELOW_THRESHOLD_COMPACTOR
-                } else {
-                    result.compactor_name.as_str()
-                };
+                result.compactor_name.as_str()
+            };
+            let mut recall_id = String::new();
+            let mut recall_error = String::new();
+            if worth {
+                match archive_compaction(&raw, result.output.clone()) {
+                    Ok((archived_out, id)) => {
+                        final_out = archived_out;
+                        recall_id = id;
+                        set_text_content(b, &final_out);
+                        patches.push(OutputPatch {
+                            id: tool_use_id.clone(),
+                            kind: OutputKind::Anthropic,
+                            new_text: final_out.clone(),
+                        });
+                        modified = true;
+                        compactor = result.compactor_name.as_str();
+                    }
+                    Err(e) => {
+                        compactor = RECALL_FAILED_COMPACTOR;
+                        recall_error = e;
+                    }
+                }
             }
             entry.tool_results.push(telemetry_for_final(
                 &tool_use_id,
@@ -451,6 +456,7 @@ impl Proxy {
                 &final_out,
                 compactor,
                 &recall_id,
+                &recall_error,
             ));
             dump_artifact(self, &tool_use_id, tu, &raw, &final_out, compactor);
         }
@@ -522,32 +528,42 @@ impl Proxy {
                 raw.clone()
             };
             let worth = result.changed && savings_reach_threshold(raw.len(), candidate.len());
-            let final_out;
-            let compactor;
-            let recall_id;
-            if worth {
-                let (archived_out, id) = archive_compaction(&raw, candidate);
-                final_out = archived_out;
-                recall_id = id;
-                set_responses_output_text(block, &final_out);
-                patches.push(OutputPatch {
-                    id: call_id.clone(),
-                    kind: OutputKind::Responses,
-                    new_text: final_out.clone(),
-                });
-                modified = true;
-                compactor = result.compactor_name.as_str();
+            let mut final_out = raw.clone();
+            let mut compactor = if result.changed {
+                BELOW_THRESHOLD_COMPACTOR
             } else {
-                final_out = raw.clone();
-                recall_id = String::new();
-                compactor = if result.changed {
-                    BELOW_THRESHOLD_COMPACTOR
-                } else {
-                    result.compactor_name.as_str()
-                };
+                result.compactor_name.as_str()
+            };
+            let mut recall_id = String::new();
+            let mut recall_error = String::new();
+            if worth {
+                match archive_compaction(&raw, candidate) {
+                    Ok((archived_out, id)) => {
+                        final_out = archived_out;
+                        recall_id = id;
+                        set_responses_output_text(block, &final_out);
+                        patches.push(OutputPatch {
+                            id: call_id.clone(),
+                            kind: OutputKind::Responses,
+                            new_text: final_out.clone(),
+                        });
+                        modified = true;
+                        compactor = result.compactor_name.as_str();
+                    }
+                    Err(e) => {
+                        compactor = RECALL_FAILED_COMPACTOR;
+                        recall_error = e;
+                    }
+                }
             }
             entry.tool_results.push(telemetry_for_final(
-                &call_id, tu, &raw, &final_out, compactor, &recall_id,
+                &call_id,
+                tu,
+                &raw,
+                &final_out,
+                compactor,
+                &recall_id,
+                &recall_error,
             ));
             dump_artifact(self, &call_id, tu, &raw, &final_out, compactor);
         }
@@ -591,23 +607,24 @@ pub(super) fn has_omission_marker(text: &str) -> bool {
 /// Archive the original output for every accepted rewrite. When the compacted
 /// output visibly dropped lines and the hint still leaves the rewrite above
 /// the savings threshold, append a short recall suffix pointing at the archive.
-/// Returns the final compacted text and the recall id (empty if not archived).
-pub(super) fn archive_compaction(raw: &str, compacted: String) -> (String, String) {
+/// Returns the final compacted text and the recall id. On archive failure the
+/// caller must fall back to the raw output and record the returned error.
+pub(super) fn archive_compaction(raw: &str, compacted: String) -> Result<(String, String), String> {
     let id = match recall::store(raw) {
         Ok(id) => id,
         Err(e) => {
             eprintln!("warning: cannot store recall output: {}", e);
-            return (compacted, String::new());
+            return Err(e);
         }
     };
     if !has_omission_marker(&compacted) {
-        return (compacted, id);
+        return Ok((compacted, id));
     }
     let hint = format!("\n[token-saver recall: tks recall {}]", id);
     if savings_reach_threshold(raw.len(), compacted.len() + hint.len()) {
-        (format!("{}{}", compacted, hint), id)
+        Ok((format!("{}{}", compacted, hint), id))
     } else {
-        (compacted, id)
+        Ok((compacted, id))
     }
 }
 
@@ -1015,6 +1032,7 @@ pub(super) fn telemetry_for_final(
     final_out: &str,
     compactor_name: &str,
     recall_id: &str,
+    recall_error: &str,
 ) -> ToolResult {
     let (path, rng) = tool_read_target(tu);
     let original = raw.len();
@@ -1035,6 +1053,7 @@ pub(super) fn telemetry_for_final(
         file_path: path,
         read_range: rng,
         recall_id: recall_id.to_string(),
+        recall_error: recall_error.to_string(),
     }
 }
 

@@ -110,6 +110,8 @@ tks recall --purge --yes
 
 只删除归档 `.txt` 文件并输出清理条数/字节数。
 
+如果归档写入失败（如目录不可写或磁盘已满），代理会放弃本次改写保持原文，JSONL 中该工具结果的 `compactor` 会记为 `recall_failed`，并用 `recall_error` 记录原因，不写 `recall_id`。
+
 ## 查看 CLI 帮助
 
 ```bash
