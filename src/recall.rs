@@ -1,9 +1,11 @@
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::SystemTime;
 
 const MAX_ENTRIES: usize = 500;
+static STORE_LOCK: Mutex<()> = Mutex::new(());
 const KEEP_ENTRIES: usize = 400;
 const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 const KEEP_TOTAL_BYTES: u64 = 48 * 1024 * 1024;
@@ -17,8 +19,7 @@ pub fn default_dir() -> PathBuf {
     }
     #[cfg(test)]
     {
-        return std::env::temp_dir()
-            .join(format!("token-saver-recall-test-{}", std::process::id()));
+        std::env::temp_dir().join(format!("token-saver-recall-test-{}", std::process::id()))
     }
     #[cfg(not(test))]
     match std::env::var_os("HOME") {
@@ -84,6 +85,23 @@ fn open_new(path: &Path) -> io::Result<fs::File> {
     options.open(path)
 }
 
+fn lock_dir(dir: &Path) -> Result<fs::File, String> {
+    let path = dir.join(".lock");
+    let mut options = fs::OpenOptions::new();
+    options.create(true).read(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(&path)
+        .map_err(|e| format!("cannot open {}: {}", path.display(), e))?;
+    file.lock()
+        .map_err(|e| format!("cannot lock {}: {}", path.display(), e))?;
+    Ok(file)
+}
+
 fn prune(dir: &Path) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
@@ -116,7 +134,9 @@ fn prune(dir: &Path) {
 }
 
 pub fn store_in(dir: &Path, raw: &str) -> Result<String, String> {
+    let _process_lock = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
     ensure_dir(dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
+    let _dir_lock = lock_dir(dir)?;
     // Trim before adding the new entry so the just-written output is never
     // evicted as an oldest tie.
     prune(dir);
@@ -130,11 +150,19 @@ pub fn store_in(dir: &Path, raw: &str) -> Result<String, String> {
         }
         match open_new(&path) {
             Ok(mut file) => {
-                file.write_all(raw.as_bytes())
-                    .map_err(|e| format!("cannot write {}: {}", path.display(), e))?;
+                if let Err(e) = file.write_all(raw.as_bytes()) {
+                    drop(file);
+                    let _ = fs::remove_file(&path);
+                    return Err(format!("cannot write {}: {}", path.display(), e));
+                }
                 return Ok(id);
             }
-            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                if fs::read_to_string(&path).ok().as_deref() == Some(raw) {
+                    return Ok(id);
+                }
+                continue;
+            }
             Err(e) => return Err(format!("cannot create {}: {}", path.display(), e)),
         }
     }
@@ -233,6 +261,77 @@ mod tests {
         assert_eq!(salted_id("x", 0), content_id("x"));
         assert_ne!(salted_id("x", 1), content_id("x"));
         assert_eq!(salted_id("x", 1).len(), 16);
+    }
+
+    #[test]
+    fn concurrent_store_same_output_reuses_one_id_and_file() {
+        let dir = temp_dir();
+        let raw = "shared tool output line\n".repeat(200);
+        let ids: Vec<String> = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..12)
+                .map(|_| scope.spawn(|| store_in(&dir, &raw).unwrap()))
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .collect()
+        });
+        let want = content_id(&raw);
+        assert!(ids.iter().all(|id| id == &want), "{:?}", ids);
+        assert_eq!(load_in(&dir, &want).unwrap(), raw);
+        let txt_count = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("txt"))
+            .count();
+        assert_eq!(txt_count, 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn concurrent_store_distinct_outputs_keeps_every_entry() {
+        let dir = temp_dir();
+        let raws: Vec<String> = (0..32)
+            .map(|i| format!("concurrent output {}\n{}", i, "x".repeat(i * 17)))
+            .collect();
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = raws
+                .iter()
+                .map(|raw| scope.spawn(|| store_in(&dir, raw).unwrap()))
+                .collect();
+            for handle in handles {
+                handle.join().unwrap();
+            }
+        });
+        for raw in &raws {
+            let id = content_id(raw);
+            assert_eq!(load_in(&dir, &id).unwrap(), *raw);
+        }
+        let txt_count = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.path().extension().and_then(|x| x.to_str()) == Some("txt"))
+            .count();
+        assert_eq!(txt_count, raws.len());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn partial_existing_file_uses_next_salt_without_losing_original() {
+        let dir = temp_dir();
+        fs::create_dir_all(&dir).unwrap();
+        let raw = "complete original output";
+        let base_id = content_id(raw);
+        fs::write(dir.join(format!("{}.txt", base_id)), "partial").unwrap();
+        let got = store_in(&dir, raw).unwrap();
+        assert_ne!(got, base_id);
+        assert_eq!(got.len(), 16);
+        assert_eq!(load_in(&dir, &got).unwrap(), raw);
+        assert_eq!(
+            fs::read_to_string(dir.join(format!("{}.txt", base_id))).unwrap(),
+            "partial"
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
