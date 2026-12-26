@@ -92,12 +92,77 @@ mod tests {
         g.observe("s", usage(5000, 0), true, 103);
         assert!(!g.is_bypassed("s", 104));
 
-        for compacted in [false, true] {
-            let mut g = CacheGuard::default();
-            g.observe("s", usage(500, 400), true, 100);
-            g.observe("s", usage(500, 0), compacted, 101);
-            g.observe("s", usage(500, 0), compacted, 102);
-            assert!(!g.is_bypassed("s", 103));
-        }
+        let mut g = CacheGuard::default();
+        g.observe("s", usage(500, 400), true, 100);
+        g.observe("s", usage(500, 0), true, 101);
+        g.observe("s", usage(500, 0), true, 102);
+        assert!(!g.is_bypassed("s", 103));
+
+        let mut g = CacheGuard::default();
+        g.observe("s", usage(5000, 4000), true, 100);
+        g.observe("s", usage(5000, 0), false, 101);
+        g.observe("s", usage(5000, 0), false, 102);
+        assert!(!g.is_bypassed("s", 103));
+    }
+
+    #[test]
+    fn prompt_threshold_boundary_is_inclusive() {
+        let mut below = CacheGuard::default();
+        below.observe("s", usage(999, 500), true, 100);
+        below.observe("s", usage(999, 0), true, 101);
+        below.observe("s", usage(999, 0), true, 102);
+        assert!(!below.is_bypassed("s", 103));
+
+        let mut at = CacheGuard::default();
+        at.observe("s", usage(1000, 500), true, 100);
+        at.observe("s", usage(1000, 0), true, 101);
+        at.observe("s", usage(1000, 0), true, 102);
+        assert!(at.is_bypassed("s", 103));
+    }
+
+    #[test]
+    fn sessions_are_isolated_and_unknown_key_is_not_bypassed() {
+        let mut g = CacheGuard::default();
+        g.observe("a", usage(5000, 4000), true, 100);
+        g.observe("b", usage(5000, 4000), true, 100);
+        g.observe("a", usage(5000, 0), true, 101);
+        g.observe("a", usage(5000, 0), true, 102);
+        assert!(g.is_bypassed("a", 103));
+        assert!(!g.is_bypassed("b", 103));
+        assert!(!g.is_bypassed("unknown", 103));
+
+        g.observe("b", usage(5000, 0), true, 101);
+        assert!(!g.is_bypassed("b", 103));
+        g.observe("b", usage(5000, 0), true, 102);
+        assert!(g.is_bypassed("b", 103));
+    }
+
+    #[test]
+    fn zero_prompt_and_empty_key_are_ignored() {
+        let mut g = CacheGuard::default();
+        g.observe("", usage(5000, 4000), true, 100);
+        g.observe("", usage(5000, 0), true, 101);
+        g.observe("", usage(5000, 0), true, 102);
+        assert!(!g.is_bypassed("", 103));
+
+        g.observe("s", usage(0, 0), true, 100);
+        g.observe("s", usage(0, 0), true, 101);
+        assert!(!g.is_bypassed("s", 102));
+    }
+
+    #[test]
+    fn retrips_after_bypass_expires() {
+        let mut g = CacheGuard::default();
+        g.observe("s", usage(5000, 4000), true, 100);
+        g.observe("s", usage(5000, 0), true, 101);
+        g.observe("s", usage(5000, 0), true, 102);
+        assert!(g.is_bypassed("s", 102));
+        let expired = 102 + BYPASS_SECS;
+        assert!(!g.is_bypassed("s", expired));
+        g.observe("s", usage(5000, 0), true, expired + 1);
+        assert!(!g.is_bypassed("s", expired + 2));
+        g.observe("s", usage(5000, 0), true, expired + 2);
+        assert!(g.is_bypassed("s", expired + 3));
+        assert!(g.is_bypassed("s", expired + 2 + BYPASS_SECS - 1));
     }
 }
