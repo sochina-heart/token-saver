@@ -384,16 +384,35 @@ fn config_level_applies_without_cli_flag() {
     }
     expected.push_str("... +40 more commits\n");
     let forwarded = upstream.forwarded_output(0);
-    assert_eq!(forwarded, expected);
+    let hint_prefix = format!("{}\n[token-saver recall: tks recall ", expected);
+    assert!(
+        forwarded.starts_with(&hint_prefix),
+        "expected compacted output with recall hint: {}",
+        forwarded
+    );
+    let id = forwarded
+        .strip_prefix(&hint_prefix)
+        .and_then(|rest| rest.strip_suffix(']'))
+        .expect("recall hint suffix");
+    assert_eq!(id.len(), 16);
+    assert!(id.bytes().all(|b| b.is_ascii_hexdigit()));
+
+    let recalled = proxy_cmd()
+        .args(["recall", id])
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    assert!(recalled.status.success());
+    assert_eq!(String::from_utf8(recalled.stdout).unwrap(), oneline);
 
     let entry = entries(&home).pop().expect("JSONL entry");
     assert_eq!(entry["level"], 3);
     assert_eq!(entry["tool_results"][0]["compactor"], "git_log");
     assert_eq!(entry["tool_results"][0]["original_chars"], oneline.len());
-    // Level 3 keeps 10 commits plus the omission line, unlike level 2's 20.
+    // Level 3 keeps 10 commits plus the omission line and recall hint.
     assert_eq!(
         entry["tool_results"][0]["compacted_chars"],
-        expected.len(),
+        forwarded.len(),
         "{}",
         entry
     );

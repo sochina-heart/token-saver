@@ -9,6 +9,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::compact::{Registry, ToolInput};
+use crate::recall;
 use crate::telemetry::{Entry, Logger, ReadRange, ToolResult};
 
 use super::bash_read_range::parse_bash_read_range;
@@ -422,7 +423,7 @@ impl Proxy {
             let final_out;
             let compactor;
             if worth {
-                final_out = result.output.clone();
+                final_out = with_recall_hint(&raw, result.output.clone());
                 set_text_content(b, &final_out);
                 patches.push(OutputPatch {
                     id: tool_use_id.clone(),
@@ -519,7 +520,7 @@ impl Proxy {
             let final_out;
             let compactor;
             if worth {
-                final_out = candidate;
+                final_out = with_recall_hint(&raw, candidate);
                 set_responses_output_text(block, &final_out);
                 patches.push(OutputPatch {
                     id: call_id.clone(),
@@ -547,6 +548,37 @@ impl Proxy {
 
 pub(super) fn savings_reach_threshold(raw_len: usize, new_len: usize) -> bool {
     raw_len.saturating_sub(new_len) >= MIN_SAVED_CHARS
+}
+
+fn needs_recall_hint(text: &str) -> bool {
+    text.contains("... omitted ") || text.contains("... +")
+}
+
+/// Attach a recall id only when the compacted output visibly dropped lines
+/// and the suffix still leaves the rewrite above the savings threshold.
+pub(super) fn with_recall_hint(raw: &str, compacted: String) -> String {
+    if !needs_recall_hint(&compacted) {
+        return compacted;
+    }
+    let id = recall::content_id(raw);
+    let hint = format!("\n[token-saver recall: tks recall {}]", id);
+    if !savings_reach_threshold(raw.len(), compacted.len() + hint.len()) {
+        return compacted;
+    }
+    match recall::store(raw) {
+        Ok(stored_id) => {
+            let hint = format!("\n[token-saver recall: tks recall {}]", stored_id);
+            if savings_reach_threshold(raw.len(), compacted.len() + hint.len()) {
+                format!("{}{}", compacted, hint)
+            } else {
+                compacted
+            }
+        }
+        Err(e) => {
+            eprintln!("warning: cannot store recall output: {}", e);
+            compacted
+        }
+    }
 }
 
 pub(super) fn cache_session_key(req: &Value, cwd: &str) -> String {

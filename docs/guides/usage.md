@@ -94,6 +94,16 @@ tail -n 1 ~/.cache/token-saver/proxy.jsonl | jq \
 
 `cwd` 为空时，这一字段不会出现在 JSON 行里。调试转储用法见 [日志与调试](logging-debugging.md)。完整 `gain` 参数见 `tks gain --help`。
 
+## 取回被截断的原文
+
+压缩输出里出现 `... omitted ...` 或 `... +N more...` 且仍省至少 16 字符时，末尾会附加 `[token-saver recall: tks recall <id>]`。用短别名取回原文：
+
+```bash
+tks recall <id>
+```
+
+原文保存在 `~/.cache/token-saver/recall/<id>.txt`，可用 `TOKEN_SAVER_RECALL_DIR` 覆盖目录；最多保留 500 条，超出时按修改时间清理最旧的。
+
 ## 查看 CLI 帮助
 
 ```bash
@@ -101,6 +111,7 @@ tail -n 1 ~/.cache/token-saver/proxy.jsonl | jq \
 ./target/release/token-saver env --help
 ./target/release/token-saver gain --help
 tks gain --help
+./target/release/token-saver recall --help
 ./target/release/token-saver --version
 ```
 

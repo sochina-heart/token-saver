@@ -11,6 +11,8 @@
 
 历史轮次里已经出现过的工具结果不会重新压缩、不会重新记日志，也不会重新转储。若某会话先前有 prompt cache 命中、随后在压缩请求上连续两次大 prompt 零命中，该会话 600 秒内会跳过压缩并原样透传；状态在内存中，重启清空。
 
+截断输出带有省略标记且仍满足节省阈值时，会在末尾追加 `[token-saver recall: tks recall <id>]`，原文写入 `~/.cache/token-saver/recall/`（`TOKEN_SAVER_RECALL_DIR` 可覆盖，Unix 文件 0600、目录 0700，超过 500 条清理最旧）。该提示计入 `compacted_chars`。
+
 ## 固定上游并开启调试转储
 
 ```bash

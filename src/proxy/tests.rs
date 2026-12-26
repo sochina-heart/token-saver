@@ -854,6 +854,31 @@ fn savings_threshold_skips_tiny_rewrites() {
 }
 
 #[test]
+fn recall_hint_is_added_only_for_truncated_output_with_saving_room() {
+    let raw = format!("{}middle\n", "line\n".repeat(200));
+    let compacted = format!(
+        "{}... omitted 100 lines ...\n{}",
+        "line\n".repeat(20),
+        "line\n".repeat(20)
+    );
+    let got = with_recall_hint(&raw, compacted.clone());
+    assert!(got.starts_with(&compacted));
+    let id = got
+        .split_once("tks recall ")
+        .and_then(|(_, rest)| rest.strip_suffix(']'))
+        .expect("recall id in hint");
+    assert_eq!(id.len(), 16);
+    assert_eq!(crate::recall::load(id).unwrap(), raw);
+
+    let plain = "compacted without marker".to_string();
+    assert_eq!(with_recall_hint(&raw, plain.clone()), plain);
+
+    let close = "... omitted 1 lines ...\nshort";
+    let tiny_raw = format!("{}xxxxxxxxxx", close);
+    assert_eq!(with_recall_hint(&tiny_raw, close.to_string()), close);
+}
+
+#[test]
 fn cache_session_key_prefers_explicit_keys() {
     assert_eq!(
         cache_session_key(&json!({"prompt_cache_key": " k1 "}), "/repo"),
@@ -1986,11 +2011,16 @@ fn rewrite_escapes_special_characters_in_compacted_text() {
             i, i
         ));
     }
-    let expected = compact_expected(&p, "Bash", json!({"command": "git log --oneline"}), &raw);
-    assert!(expected.contains('"'), "{}", expected);
-    assert!(expected.contains('\\'), "{}", expected);
-    assert!(expected.contains('中'), "{}", expected);
-    assert!(expected.contains('\n'), "{}", expected);
+    let compacted = compact_expected(&p, "Bash", json!({"command": "git log --oneline"}), &raw);
+    assert!(compacted.contains('"'), "{}", compacted);
+    assert!(compacted.contains('\\'), "{}", compacted);
+    assert!(compacted.contains('中'), "{}", compacted);
+    assert!(compacted.contains('\n'), "{}", compacted);
+    let expected = format!(
+        "{}\n[token-saver recall: tks recall {}]",
+        compacted,
+        crate::recall::content_id(&raw)
+    );
 
     let responses_body = build_responses_request_body(
         "call_enc",

@@ -2,6 +2,7 @@ mod compact;
 mod config;
 mod gain;
 mod proxy;
+mod recall;
 mod telemetry;
 
 use axum::extract::{Request, State};
@@ -34,6 +35,7 @@ Usage:
   {name} [flags]              run the proxy in the foreground
   {name} env [flags]          print shell exports for agent base URLs
   {name} gain [flags]         show token savings summary and history
+  {name} recall <id>         print original output saved for a recall id
   {name} --version            print version
 
 Examples:
@@ -60,6 +62,9 @@ async fn main() {
     }
     if args.first().map(|s| s.as_str()) == Some("gain") {
         exit(gain::run(&args[1..]));
+    }
+    if args.first().map(|s| s.as_str()) == Some("recall") {
+        exit(recall::run(&args[1..]));
     }
 
     let mut config_path: Option<String> = None;
