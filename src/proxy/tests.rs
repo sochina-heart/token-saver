@@ -17,16 +17,21 @@ use std::time::{Duration, SystemTime};
 use crate::compact::Registry;
 use crate::telemetry::Logger;
 
-fn new_test_proxy(upstream: &str) -> Proxy {
+fn new_test_proxy_with_logger(upstream: &str) -> (Proxy, Arc<Logger>) {
+    let logger = Arc::new(Logger::in_memory());
     let mut p = Proxy::new(Config {
         upstream: upstream.to_string(),
         verbose: false,
-        logger: Arc::new(Logger::in_memory()),
+        logger: logger.clone(),
         registry: Arc::new(Registry::default_registry()),
         dump_dir: String::new(),
     });
     p.codex_auth = None;
-    p
+    (p, logger)
+}
+
+fn new_test_proxy(upstream: &str) -> Proxy {
+    new_test_proxy_with_logger(upstream).0
 }
 
 fn new_test_proxy_at_level(upstream: &str, level: i64) -> Proxy {
@@ -775,14 +780,26 @@ fn telemetry_only_trailing_turn() {
                     continue;
                 }
                 let text = blk["content"].as_str().unwrap_or("");
-                if text.is_empty() || text.contains("(use \"git add\"") {
+                if text.is_empty() || text.contains("(use \"git add") {
                     continue;
                 }
                 compacted_count += 1;
             }
         }
     }
-    assert_eq!(compacted_count, 4);
+    assert_eq!(compacted_count, 1);
+    let raw_history = out["messages"][2]["content"][0]["content"]
+        .as_str()
+        .unwrap();
+    assert!(
+        raw_history.contains("(use \"git add"),
+        "historical output must stay raw: {}",
+        raw_history
+    );
+    let last_turn = out["messages"][8]["content"][0]["content"]
+        .as_str()
+        .unwrap();
+    assert!(!last_turn.contains("(use \"git add"), "{}", last_turn);
 
     let body = build_anthropic_history_body(2, false);
     let (_, entry) = p.process_request(&body, "POST", "/v1/messages", "application/json");
@@ -800,12 +817,32 @@ fn telemetry_only_trailing_turn() {
             continue;
         }
         let text = it["output"].as_str().unwrap_or("");
-        if text.is_empty() || text.contains("(use \"git add\"") {
+        if text.is_empty() || text.contains("(use \"git add") {
             continue;
         }
         compacted_count += 1;
     }
-    assert_eq!(compacted_count, 5);
+    assert_eq!(compacted_count, 1);
+    let raw_history = out["input"][2]["output"].as_str().unwrap();
+    assert!(
+        raw_history.contains("(use \"git add"),
+        "historical output must stay raw: {}",
+        raw_history
+    );
+    let last = out["input"].as_array().unwrap().last().unwrap();
+    let last_text = last["output"].as_str().unwrap();
+    assert!(!last_text.contains("(use \"git add"), "{}", last_text);
+
+    let mut follow_up: Value = serde_json::from_slice(&build_responses_history_body(2)).unwrap();
+    follow_up["input"].as_array_mut().unwrap().push(json!({
+        "type": "message",
+        "role": "user",
+        "content": "follow-up question with no tool"
+    }));
+    let raw = serde_json::to_vec(&follow_up).unwrap();
+    let (out, entry) = p.process_request(&raw, "POST", "/v1/responses", "application/json");
+    assert_eq!(out, raw);
+    assert!(entry.map(|e| e.tool_results.is_empty()).unwrap_or(true));
 }
 
 async fn counted_echo(State(hits): State<Arc<AtomicUsize>>, req: AxumRequest) -> Response {
@@ -865,6 +902,101 @@ async fn handler_forwards_to_upstream() {
         .unwrap();
     assert!(!compacted.contains("(use \"git add\""), "{}", compacted);
     assert!(compacted.len() < raw_status.len());
+}
+
+#[tokio::test]
+async fn handler_records_cache_usage_from_json_response() {
+    let upstream_body = r#"{"id":"resp_1","usage":{"input_tokens":1000,"input_tokens_details":{"cached_tokens":750},"output_tokens":20}}"#;
+    let app = Router::new().fallback(move || async move {
+        Response::builder()
+            .header("content-type", "application/json")
+            .body(Body::from(upstream_body))
+            .unwrap()
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let (p, logger) = new_test_proxy_with_logger(&format!("http://{}", addr));
+    let req_body = build_responses_request_body(
+        "call_usage",
+        "function_call",
+        "exec_command",
+        r#"{"cmd":"git status"}"#,
+        &git_status_output(),
+    );
+    let req = AxumRequest::builder()
+        .method("POST")
+        .uri("/v1/responses")
+        .header("content-type", "application/json")
+        .body(Body::from(req_body))
+        .unwrap();
+    let resp = p.handle_request(req).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(bytes.as_ref(), upstream_body.as_bytes());
+
+    let entries = logger.captured();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].prompt_tokens, 1000);
+    assert_eq!(entries[0].cached_tokens, 750);
+    assert_eq!(entries[0].cache_hit_pct, 75);
+    let json = serde_json::to_value(&entries[0]).unwrap();
+    assert_eq!(json["prompt_tokens"], 1000);
+    assert_eq!(json["cached_tokens"], 750);
+    assert_eq!(json["cache_hit_pct"], 75);
+}
+
+#[tokio::test]
+async fn handler_records_cache_usage_from_sse_response() {
+    let sse = concat!(
+        "event: response.output_text.delta\n",
+        "data: {\"type\":\"response.output_text.delta\",\"delta\":\"ok\"}\n\n",
+        "event: response.completed\n",
+        "data: {\"type\":\"response.completed\",\"response\":{\"usage\":{\"input_tokens\":2000,\"input_tokens_details\":{\"cached_tokens\":1500}}}}\n\n"
+    );
+    let app = Router::new().fallback(move || async move {
+        Response::builder()
+            .header("content-type", "text/event-stream")
+            .body(Body::from(sse))
+            .unwrap()
+    });
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    let (p, logger) = new_test_proxy_with_logger(&format!("http://{}", addr));
+    let req_body = build_responses_request_body(
+        "call_sse",
+        "function_call",
+        "exec_command",
+        r#"{"cmd":"git status"}"#,
+        &git_status_output(),
+    );
+    let req = AxumRequest::builder()
+        .method("POST")
+        .uri("/v1/responses")
+        .header("content-type", "application/json")
+        .body(Body::from(req_body))
+        .unwrap();
+    let resp = p.handle_request(req).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    let bytes = axum::body::to_bytes(resp.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    assert_eq!(bytes.as_ref(), sse.as_bytes());
+
+    let entries = logger.captured();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].prompt_tokens, 2000);
+    assert_eq!(entries[0].cached_tokens, 1500);
+    assert_eq!(entries[0].cache_hit_pct, 75);
 }
 
 #[tokio::test]

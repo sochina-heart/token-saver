@@ -80,6 +80,8 @@ struct Sample {
     compactor: String,
     original_chars: usize,
     compacted_chars: usize,
+    prompt_tokens: usize,
+    cached_tokens: usize,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -91,6 +93,8 @@ struct Totals {
     output_tokens: usize,
     saved_tokens: usize,
     saving_pct: f64,
+    prompt_tokens: usize,
+    cached_tokens: usize,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -370,7 +374,8 @@ fn samples_from_entry(entry: &Entry) -> Vec<Sample> {
     entry
         .tool_results
         .iter()
-        .map(|tr| Sample {
+        .enumerate()
+        .map(|(i, tr)| Sample {
             ts: entry.timestamp,
             command: command_key(tr),
             tool_name: tr.tool_name.clone(),
@@ -381,6 +386,16 @@ fn samples_from_entry(entry: &Entry) -> Vec<Sample> {
             },
             original_chars: tr.original_chars,
             compacted_chars: tr.compacted_chars,
+            prompt_tokens: if i == 0 {
+                entry.prompt_tokens as usize
+            } else {
+                0
+            },
+            cached_tokens: if i == 0 {
+                entry.cached_tokens as usize
+            } else {
+                0
+            },
         })
         .collect()
 }
@@ -508,6 +523,8 @@ fn totals(samples: &[Sample]) -> Totals {
         t.compacted_chars += s.compacted_chars;
         t.input_tokens += estimate_tokens(s.original_chars);
         t.output_tokens += estimate_tokens(s.compacted_chars);
+        t.prompt_tokens += s.prompt_tokens;
+        t.cached_tokens += s.cached_tokens;
     }
     t.saved_tokens = t.input_tokens.saturating_sub(t.output_tokens);
     t.saving_pct = pct(
@@ -654,6 +671,17 @@ fn render_text(samples: &[Sample], args: &GainArgs) -> Result<(), String> {
             })
         ),
     );
+    if t.prompt_tokens > 0 {
+        print_kpi(
+            "Prompt cache hit",
+            format!(
+                "{:.1}% ({} / {})",
+                pct(t.cached_tokens, t.prompt_tokens),
+                format_tokens(t.cached_tokens),
+                format_tokens(t.prompt_tokens)
+            ),
+        );
+    }
     outln!();
     outln!("Token counts are estimated as bytes / 4. The percentage is a tool-output size ratio.");
     outln!();
@@ -962,6 +990,9 @@ fn render_json(samples: &[Sample], args: &GainArgs) -> Result<(), String> {
             "avg_savings_pct": t.saving_pct,
             "total_original_chars": t.original_chars,
             "total_compacted_chars": t.compacted_chars,
+            "prompt_tokens": t.prompt_tokens,
+            "cached_tokens": t.cached_tokens,
+            "cache_hit_pct": pct(t.cached_tokens, t.prompt_tokens),
         }),
     );
     out.insert(
@@ -1138,6 +1169,8 @@ mod tests {
             compactor: "git_status".to_string(),
             original_chars: orig,
             compacted_chars: comp,
+            prompt_tokens: 0,
+            cached_tokens: 0,
         }
     }
 

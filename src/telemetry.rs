@@ -66,9 +66,19 @@ pub struct Entry {
     pub level: u8,
     #[serde(rename = "cwd", default, skip_serializing_if = "String::is_empty")]
     pub cwd: String,
+    #[serde(rename = "prompt_tokens", default, skip_serializing_if = "is_zero_u64")]
+    pub prompt_tokens: u64,
+    #[serde(rename = "cached_tokens", default, skip_serializing_if = "is_zero_u64")]
+    pub cached_tokens: u64,
+    #[serde(rename = "cache_hit_pct", default, skip_serializing_if = "is_zero_i64")]
+    pub cache_hit_pct: i64,
 }
 
 fn is_zero_i64(v: &i64) -> bool {
+    *v == 0
+}
+
+fn is_zero_u64(v: &u64) -> bool {
     *v == 0
 }
 
@@ -78,6 +88,7 @@ pub struct Logger {
 
 struct Inner {
     file: Option<File>,
+    captured: Option<Vec<Entry>>,
 }
 
 pub fn log_path() -> PathBuf {
@@ -157,8 +168,21 @@ impl Logger {
     #[cfg(test)]
     pub fn in_memory() -> Self {
         Self {
-            inner: Mutex::new(Inner { file: None }),
+            inner: Mutex::new(Inner {
+                file: None,
+                captured: Some(Vec::new()),
+            }),
         }
+    }
+
+    #[cfg(test)]
+    pub fn captured(&self) -> Vec<Entry> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .captured
+            .clone()
+            .unwrap_or_default()
     }
 
     pub fn new() -> Self {
@@ -176,12 +200,19 @@ impl Logger {
         };
 
         Self {
-            inner: Mutex::new(Inner { file }),
+            inner: Mutex::new(Inner {
+                file,
+                captured: None,
+            }),
         }
     }
 
     pub fn log(&self, e: &Entry) {
         let mut inner = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(buf) = inner.captured.as_mut() {
+            buf.push(e.clone());
+            return;
+        }
         if let Some(file) = inner.file.as_mut() {
             if let Ok(line) = serde_json::to_string(e) {
                 let _ = file.write_all(line.as_bytes());

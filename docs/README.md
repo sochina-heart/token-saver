@@ -21,6 +21,7 @@
 | [复合命令分段压缩](plans/2026-12-25-compound-command-compaction.md) | 需求背景、使用场景、范围、验收标准与实现记录 |
 | [rtk 命令透传](plans/2026-12-26-rtk-command-passthrough.md) | 避免与 Codex rtk hook 二次压缩，`rtk` 前缀命令整段透传 |
 | [Codex zstd 请求体解码](plans/2026-12-26-codex-zstd-request-decoding.md) | 解码 Codex 0.180 的 zstd 压缩请求体后走压缩与日志链路 |
+| [Prompt cache 历史冻结与命中率指标](plans/2026-12-26-prompt-cache-freeze-and-hit-rate.md) | 只压新轮工具输出、旧历史字节冻结，并记录上游 prompt cache 命中率 |
 
 ## 发布
 

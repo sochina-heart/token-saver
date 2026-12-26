@@ -1,7 +1,7 @@
 # 日志与调试
 
 - JSONL 记录：默认写入 `~/.cache/token-saver/proxy.jsonl`。只有当轮请求处理了至少一条工具结果，并且上游发送成功后才会追加。健康检查、没有工具结果的请求不会写入。文件不轮转，也不限制大小。
-- 记录内容：每行保存请求元数据和工具摘要，不保存原始或压缩后的工具正文。有 `cwd` 时会写入该字段；`turn_index` 为 0、空的 `file_path`、缺失的 `read_range` 会省略。
+- 记录内容：每行保存请求元数据和工具摘要，不保存原始或压缩后的工具正文。有 `cwd` 时会写入该字段；`turn_index` 为 0、空的 `file_path`、缺失的 `read_range` 会省略。响应流结束后还会从上游 usage 写入 `prompt_tokens`、`cached_tokens`、`cache_hit_pct`（无 usage 或旧记录时省略）。
 - 节省统计：`token-saver gain` 或短别名 `tks gain`。`tks gain --project` 只统计当前项目目录；没有 `cwd` 的旧记录不会算进去。token 数按字节数除以 4 估算。`tks gain --reset` 会清空上述 JSONL 文件；非交互环境需加 `--yes`。
 - 健康检查：`GET /health`。
 - 调试转储：使用 `--dump-compacted <dir>` 或配置 `dump_dir` 后，当轮每次工具调用会生成：
@@ -9,7 +9,7 @@
   - `<name>.comp.txt`
   - `<name>.meta.json`
 
-历史轮次里已经出现过的工具结果不会重新记日志，也不会重新转储。
+历史轮次里已经出现过的工具结果不会重新压缩、不会重新记日志，也不会重新转储。
 
 ## 固定上游并开启调试转储
 

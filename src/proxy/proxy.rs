@@ -2,6 +2,7 @@ use axum::body::Body;
 use axum::extract::Request;
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
+use futures_util::StreamExt;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -11,6 +12,7 @@ use crate::compact::{Registry, ToolInput};
 use crate::telemetry::{Entry, Logger, ReadRange, ToolResult};
 
 use super::bash_read_range::parse_bash_read_range;
+use super::cache_usage::UsageTap;
 use super::codex_auth::{is_codex_subscription_upstream, CodexAuthSource};
 use super::dump::dump_artifact;
 use super::envelope::{compact_mcp_shell_payload, split_codex_envelope};
@@ -173,8 +175,41 @@ impl Proxy {
             }
         }
 
+        let is_sse = resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .map(|v| v.to_ascii_lowercase().contains("text/event-stream"))
+            .unwrap_or(false);
+        let logger = entry
+            .as_ref()
+            .filter(|e| !e.tool_results.is_empty())
+            .map(|_| self.cfg.logger.clone());
         let stream = resp.bytes_stream();
-        let body = Body::from_stream(stream);
+        let tapped = futures_util::stream::unfold(
+            (stream, UsageTap::new(is_sse), entry, logger),
+            |(mut stream, mut tap, mut entry, logger)| async move {
+                match stream.next().await {
+                    Some(item) => {
+                        if let Ok(chunk) = &item {
+                            tap.feed(chunk);
+                        }
+                        Some((item, (stream, tap, entry, logger)))
+                    }
+                    None => {
+                        tap.finish();
+                        if let (Some(e), Some(logger)) = (entry.as_mut(), logger.as_ref()) {
+                            e.prompt_tokens = tap.usage.prompt_tokens;
+                            e.cached_tokens = tap.usage.cached_tokens;
+                            e.cache_hit_pct = tap.usage.hit_pct();
+                            logger.log(e);
+                        }
+                        None
+                    }
+                }
+            },
+        );
+        let body = Body::from_stream(tapped);
         let mut response = Response::new(body);
         *response.status_mut() =
             StatusCode::from_u16(status_u16).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -182,12 +217,6 @@ impl Proxy {
 
         if self.cfg.verbose {
             eprintln!("← {}", status_u16);
-        }
-
-        if let Some(e) = entry {
-            if !e.tool_results.is_empty() {
-                self.cfg.logger.log(&e);
-            }
         }
 
         response
@@ -321,81 +350,75 @@ impl Proxy {
         if tool_use_map.is_empty() {
             return false;
         }
-        let new_turn_idx = index_of_new_turn_user_message(messages);
+        // Freeze historical tool results so prompt-cache prefixes stay byte-stable.
+        let new_turn_idx = match index_of_new_turn_user_message(messages) {
+            Some(idx) => idx,
+            None => return false,
+        };
+        let m = match messages[new_turn_idx].as_object_mut() {
+            Some(m) => m,
+            None => return false,
+        };
+        let content = match m.get_mut("content").and_then(Value::as_array_mut) {
+            Some(c) => c,
+            None => return false,
+        };
         let mut modified = false;
 
-        for msg_idx in 0..messages.len() {
-            let is_new_turn = Some(msg_idx) == new_turn_idx;
-            let m = match messages[msg_idx].as_object_mut() {
-                Some(m) => m,
+        for block in content.iter_mut() {
+            let b = match block.as_object_mut() {
+                Some(b) => b,
                 None => continue,
             };
-            if m.get("role").and_then(Value::as_str) != Some("user") {
+            if b.get("type").and_then(Value::as_str) != Some("tool_result") {
                 continue;
             }
-            let content = match m.get_mut("content").and_then(Value::as_array_mut) {
-                Some(c) => c,
+            let tool_use_id = b
+                .get("tool_use_id")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let is_error = b.get("is_error").and_then(Value::as_bool).unwrap_or(false);
+            if is_error {
+                continue;
+            }
+            let tu = match tool_use_map.get(&tool_use_id) {
+                Some(tu) => tu,
                 None => continue,
             };
-
-            for i in 0..content.len() {
-                let b = match content[i].as_object_mut() {
-                    Some(b) => b,
-                    None => continue,
-                };
-                if b.get("type").and_then(Value::as_str) != Some("tool_result") {
-                    continue;
-                }
-                let tool_use_id = b
-                    .get("tool_use_id")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let is_error = b.get("is_error").and_then(Value::as_bool).unwrap_or(false);
-                if is_error {
-                    continue;
-                }
-                let tu = match tool_use_map.get(&tool_use_id) {
-                    Some(tu) => tu,
-                    None => continue,
-                };
-                let raw = extract_text_content(b);
-                if raw.is_empty() {
-                    continue;
-                }
-                let result = self.cfg.registry.compact(&tu.name, &tu.input, &raw);
-                let final_out;
-                if result.changed {
-                    final_out = result.output.clone();
-                    set_text_content(b, &final_out);
-                    patches.push(OutputPatch {
-                        id: tool_use_id.clone(),
-                        kind: OutputKind::Anthropic,
-                        new_text: final_out.clone(),
-                    });
-                    modified = true;
-                } else {
-                    final_out = raw.clone();
-                }
-                if is_new_turn {
-                    entry.tool_results.push(telemetry_for_final(
-                        &tool_use_id,
-                        tu,
-                        &raw,
-                        &final_out,
-                        &result.compactor_name,
-                    ));
-                    let _ = i;
-                    dump_artifact(
-                        self,
-                        &tool_use_id,
-                        tu,
-                        &raw,
-                        &final_out,
-                        &result.compactor_name,
-                    );
-                }
+            let raw = extract_text_content(b);
+            if raw.is_empty() {
+                continue;
             }
+            let result = self.cfg.registry.compact(&tu.name, &tu.input, &raw);
+            let final_out;
+            if result.changed {
+                final_out = result.output.clone();
+                set_text_content(b, &final_out);
+                patches.push(OutputPatch {
+                    id: tool_use_id.clone(),
+                    kind: OutputKind::Anthropic,
+                    new_text: final_out.clone(),
+                });
+                modified = true;
+            } else {
+                final_out = raw.clone();
+            }
+            entry.tool_results.push(telemetry_for_final(
+                &tool_use_id,
+                tu,
+                &raw,
+                &final_out,
+                &result.compactor_name,
+            ));
+            dump_artifact(
+                self,
+                &tool_use_id,
+                tu,
+                &raw,
+                &final_out,
+                &result.compactor_name,
+            );
         }
         modified
     }
@@ -410,10 +433,25 @@ impl Proxy {
         if tool_use_map.is_empty() {
             return false;
         }
+        // Only trailing tool outputs of the current turn are compacted. Older
+        // outputs are sent with their previously recorded bytes unchanged.
+        let trailing_output = input
+            .last()
+            .and_then(Value::as_object)
+            .and_then(|b| b.get("type"))
+            .and_then(Value::as_str)
+            .map(|t| t == "function_call_output" || t == "custom_tool_call_output")
+            .unwrap_or(false);
+        if !trailing_output {
+            return false;
+        }
         let last_call_idx = last_responses_tool_call_index(input);
         let mut modified = false;
 
         for item_idx in 0..input.len() {
+            if item_idx as isize <= last_call_idx {
+                continue;
+            }
             let block = match input[item_idx].as_object_mut() {
                 Some(b) => b,
                 None => continue,
@@ -457,16 +495,14 @@ impl Proxy {
             } else {
                 final_out = raw.clone();
             }
-            if item_idx as isize > last_call_idx {
-                entry.tool_results.push(telemetry_for_final(
-                    &call_id,
-                    tu,
-                    &raw,
-                    &final_out,
-                    &result.compactor_name,
-                ));
-                dump_artifact(self, &call_id, tu, &raw, &final_out, &result.compactor_name);
-            }
+            entry.tool_results.push(telemetry_for_final(
+                &call_id,
+                tu,
+                &raw,
+                &final_out,
+                &result.compactor_name,
+            ));
+            dump_artifact(self, &call_id, tu, &raw, &final_out, &result.compactor_name);
         }
         modified
     }
