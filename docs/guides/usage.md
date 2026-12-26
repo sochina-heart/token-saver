@@ -8,7 +8,7 @@
 
 # 终端 2：确认端口可访问
 curl -s http://127.0.0.1:8081/health
-# {"status":"ok","service":"token-saver","version":"2026.12.26.00.05.32","upstream":"","level":2}
+# {"status":"ok","service":"token-saver","version":"2026.12.26.12.01.09","upstream":"","level":2}
 
 # 把 Codex 的请求指向代理
 eval "$(./target/release/token-saver env --port 8081)"

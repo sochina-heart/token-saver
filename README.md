@@ -73,7 +73,7 @@ tks gain
 | [开发](docs/guides/development.md) | 格式、测试与发布构建命令 |
 | [命令覆盖需求](docs/requirements-command-coverage.md) | 尚未实现的 P2 命令与透传约束 |
 | [复合命令分段压缩需求](docs/plans/2026-12-25-compound-command-compaction.md) | 该功能的背景、范围、验收与实现记录 |
-| [版本说明](docs/release-notes.md) | 已发布版本、尚未发版的工作区内容与版本号规则 |
+| [版本说明](docs/release-notes.md) | 当前版本内容与版本号规则 |
 
 ## 许可证
 
