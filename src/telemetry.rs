@@ -72,6 +72,8 @@ pub struct Entry {
     pub cached_tokens: u64,
     #[serde(rename = "cache_hit_pct", default, skip_serializing_if = "is_zero_i64")]
     pub cache_hit_pct: i64,
+    #[serde(skip)]
+    pub session_key: String,
 }
 
 fn is_zero_i64(v: &i64) -> bool {

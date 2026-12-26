@@ -845,6 +845,79 @@ fn telemetry_only_trailing_turn() {
     assert!(entry.map(|e| e.tool_results.is_empty()).unwrap_or(true));
 }
 
+#[test]
+fn savings_threshold_skips_tiny_rewrites() {
+    assert!(!savings_reach_threshold(100, 85));
+    assert!(!savings_reach_threshold(10, 10));
+    assert!(!savings_reach_threshold(10, 20));
+    assert!(savings_reach_threshold(100, 84));
+}
+
+#[test]
+fn cache_session_key_prefers_explicit_keys() {
+    assert_eq!(
+        cache_session_key(&json!({"prompt_cache_key": " k1 "}), "/repo"),
+        "key:k1"
+    );
+    assert_eq!(
+        cache_session_key(&json!({"session_id": "s1"}), "/repo"),
+        "key:s1"
+    );
+    assert_eq!(cache_session_key(&json!({}), "/repo"), "cwd:/repo");
+    assert_eq!(cache_session_key(&json!({}), ""), "default");
+}
+
+#[test]
+fn cache_breaker_bypasses_compaction_after_repeated_misses() {
+    use super::cache_usage::CacheUsage;
+    let p = new_test_proxy("https://example.com");
+    let body = build_responses_request_body(
+        "call_breaker",
+        "function_call",
+        "exec_command",
+        r#"{"cmd":"git status"}"#,
+        &git_status_output(),
+    );
+    let now = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    {
+        let mut guard = p.cache_guard.lock().unwrap();
+        guard.observe(
+            "default",
+            CacheUsage {
+                prompt_tokens: 5000,
+                cached_tokens: 4000,
+            },
+            true,
+            now,
+        );
+        guard.observe(
+            "default",
+            CacheUsage {
+                prompt_tokens: 5000,
+                cached_tokens: 0,
+            },
+            true,
+            now + 1,
+        );
+        guard.observe(
+            "default",
+            CacheUsage {
+                prompt_tokens: 5000,
+                cached_tokens: 0,
+            },
+            true,
+            now + 2,
+        );
+    }
+    let (out, entry) = p.process_request(&body, "POST", "/v1/responses", "application/json");
+    assert_eq!(out, body);
+    let entry = entry.expect("entry");
+    assert!(entry.tool_results.is_empty());
+}
+
 async fn counted_echo(State(hits): State<Arc<AtomicUsize>>, req: AxumRequest) -> Response {
     hits.fetch_add(1, Ordering::SeqCst);
     let bytes = axum::body::to_bytes(req.into_body(), usize::MAX)

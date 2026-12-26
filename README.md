@@ -76,6 +76,7 @@ tks gain
 | [rtk 命令透传需求](docs/plans/2026-12-26-rtk-command-passthrough.md) | 避免与 Codex rtk hook 二次压缩的背景、范围与验收 |
 | [Codex zstd 请求体解码需求](docs/plans/2026-12-26-codex-zstd-request-decoding.md) | 解码 zstd 请求体的背景、范围与验收 |
 | [Prompt cache 历史冻结与命中率指标](docs/plans/2026-12-26-prompt-cache-freeze-and-hit-rate.md) | 只压新轮输出、冻结历史字节并记录命中率 |
+| [Prompt cache 改写阈值与会话熔断](docs/plans/2026-12-26-prompt-cache-threshold-and-breaker.md) | 小收益不改写、命中异常时会话级回退透传（无模型调用） |
 | [版本说明](docs/release-notes.md) | 当前版本内容与版本号规则 |
 
 ## 许可证

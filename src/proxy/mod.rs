@@ -1,4 +1,5 @@
 mod bash_read_range;
+mod cache_guard;
 mod cache_usage;
 mod codex_auth;
 mod dump;

@@ -27,7 +27,7 @@ token-saver 在代理层改写请求历史里的工具输出。上游 prompt cac
 不包含：
 
 - 不改写 Anthropic `cache_control` / breakpoint。
-- 不做命中率异常自动熔断或回退开关（后续单独评估）。
+- 命中率异常自动熔断与回退见 [阈值与会话熔断](2026-12-26-prompt-cache-threshold-and-breaker.md)。
 - 不改变压缩级别对当前轮压缩结果的影响；级别切换只影响之后的新请求，不改写历史字节。
 
 ## 优先级

@@ -5,13 +5,14 @@ use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::compact::{Registry, ToolInput};
 use crate::telemetry::{Entry, Logger, ReadRange, ToolResult};
 
 use super::bash_read_range::parse_bash_read_range;
+use super::cache_guard::CacheGuard;
 use super::cache_usage::UsageTap;
 use super::codex_auth::{is_codex_subscription_upstream, CodexAuthSource};
 use super::dump::dump_artifact;
@@ -21,6 +22,8 @@ use super::json_rewrite::{rewrite_tool_outputs, OutputKind, OutputPatch};
 use super::session::{request_cwd, turn_index};
 
 const MAX_REQUEST_BODY: usize = 32 * 1024 * 1024;
+const MIN_SAVED_CHARS: usize = 16;
+const BELOW_THRESHOLD_COMPACTOR: &str = "below_threshold";
 
 pub const ANTHROPIC_API: &str = "https://api.anthropic.com";
 pub const OPENAI_API: &str = "https://api.openai.com";
@@ -38,6 +41,7 @@ pub struct Proxy {
     pub(crate) cfg: Config,
     client: reqwest::Client,
     pub(crate) codex_auth: Option<CodexAuthSource>,
+    pub(super) cache_guard: Arc<Mutex<CacheGuard>>,
 }
 
 impl Proxy {
@@ -50,6 +54,7 @@ impl Proxy {
             cfg,
             client,
             codex_auth: CodexAuthSource::new(),
+            cache_guard: Arc::new(Mutex::new(CacheGuard::default())),
         }
     }
 
@@ -186,23 +191,36 @@ impl Proxy {
             .filter(|e| !e.tool_results.is_empty())
             .map(|_| self.cfg.logger.clone());
         let stream = resp.bytes_stream();
+        let guard = self.cache_guard.clone();
         let tapped = futures_util::stream::unfold(
-            (stream, UsageTap::new(is_sse), entry, logger),
-            |(mut stream, mut tap, mut entry, logger)| async move {
+            (stream, UsageTap::new(is_sse), entry, logger, guard),
+            |(mut stream, mut tap, mut entry, logger, guard)| async move {
                 match stream.next().await {
                     Some(item) => {
                         if let Ok(chunk) = &item {
                             tap.feed(chunk);
                         }
-                        Some((item, (stream, tap, entry, logger)))
+                        Some((item, (stream, tap, entry, logger, guard)))
                     }
                     None => {
                         tap.finish();
-                        if let (Some(e), Some(logger)) = (entry.as_mut(), logger.as_ref()) {
+                        if let Some(e) = entry.as_mut() {
                             e.prompt_tokens = tap.usage.prompt_tokens;
                             e.cached_tokens = tap.usage.cached_tokens;
                             e.cache_hit_pct = tap.usage.hit_pct();
-                            logger.log(e);
+                            let compacted = e
+                                .tool_results
+                                .iter()
+                                .any(|tr| tr.compacted_chars < tr.original_chars);
+                            guard.lock().unwrap_or_else(|p| p.into_inner()).observe(
+                                &e.session_key,
+                                tap.usage,
+                                compacted,
+                                now_unix(),
+                            );
+                            if let Some(logger) = logger.as_ref() {
+                                logger.log(e);
+                            }
                         }
                         None
                     }
@@ -293,6 +311,15 @@ impl Proxy {
             cwd: request_cwd(&req),
             ..Default::default()
         };
+        entry.session_key = cache_session_key(&req, &entry.cwd);
+        let bypassed = self
+            .cache_guard
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .is_bypassed(&entry.session_key, entry.timestamp);
+        if bypassed {
+            return (body.to_vec(), Some(entry));
+        }
 
         let has_messages = req
             .get("messages")
@@ -391,8 +418,10 @@ impl Proxy {
                 continue;
             }
             let result = self.cfg.registry.compact(&tu.name, &tu.input, &raw);
+            let worth = result.changed && savings_reach_threshold(raw.len(), result.output.len());
             let final_out;
-            if result.changed {
+            let compactor;
+            if worth {
                 final_out = result.output.clone();
                 set_text_content(b, &final_out);
                 patches.push(OutputPatch {
@@ -401,24 +430,23 @@ impl Proxy {
                     new_text: final_out.clone(),
                 });
                 modified = true;
+                compactor = result.compactor_name.as_str();
             } else {
                 final_out = raw.clone();
+                compactor = if result.changed {
+                    BELOW_THRESHOLD_COMPACTOR
+                } else {
+                    result.compactor_name.as_str()
+                };
             }
             entry.tool_results.push(telemetry_for_final(
                 &tool_use_id,
                 tu,
                 &raw,
                 &final_out,
-                &result.compactor_name,
+                compactor,
             ));
-            dump_artifact(
-                self,
-                &tool_use_id,
-                tu,
-                &raw,
-                &final_out,
-                &result.compactor_name,
-            );
+            dump_artifact(self, &tool_use_id, tu, &raw, &final_out, compactor);
         }
         modified
     }
@@ -478,13 +506,20 @@ impl Proxy {
             }
             let (header, body, had_envelope) = split_codex_envelope(&raw);
             let result = compact_tool_output(self, tu, &body);
-            let final_out;
-            if result.changed {
+            let candidate = if result.changed {
                 if had_envelope {
-                    final_out = format!("{}{}", header, result.output);
+                    format!("{}{}", header, result.output)
                 } else {
-                    final_out = result.output.clone();
+                    result.output.clone()
                 }
+            } else {
+                raw.clone()
+            };
+            let worth = result.changed && savings_reach_threshold(raw.len(), candidate.len());
+            let final_out;
+            let compactor;
+            if worth {
+                final_out = candidate;
                 set_responses_output_text(block, &final_out);
                 patches.push(OutputPatch {
                     id: call_id.clone(),
@@ -492,19 +527,42 @@ impl Proxy {
                     new_text: final_out.clone(),
                 });
                 modified = true;
+                compactor = result.compactor_name.as_str();
             } else {
                 final_out = raw.clone();
+                compactor = if result.changed {
+                    BELOW_THRESHOLD_COMPACTOR
+                } else {
+                    result.compactor_name.as_str()
+                };
             }
             entry.tool_results.push(telemetry_for_final(
-                &call_id,
-                tu,
-                &raw,
-                &final_out,
-                &result.compactor_name,
+                &call_id, tu, &raw, &final_out, compactor,
             ));
-            dump_artifact(self, &call_id, tu, &raw, &final_out, &result.compactor_name);
+            dump_artifact(self, &call_id, tu, &raw, &final_out, compactor);
         }
         modified
+    }
+}
+
+pub(super) fn savings_reach_threshold(raw_len: usize, new_len: usize) -> bool {
+    raw_len.saturating_sub(new_len) >= MIN_SAVED_CHARS
+}
+
+pub(super) fn cache_session_key(req: &Value, cwd: &str) -> String {
+    let explicit = req
+        .get("prompt_cache_key")
+        .and_then(Value::as_str)
+        .or_else(|| req.get("session_id").and_then(Value::as_str))
+        .or_else(|| req.get("conversation_id").and_then(Value::as_str));
+    if let Some(key) = explicit.map(str::trim).filter(|k| !k.is_empty()) {
+        return format!("key:{}", key);
+    }
+    let cwd = cwd.trim();
+    if cwd.is_empty() {
+        "default".to_string()
+    } else {
+        format!("cwd:{}", cwd)
     }
 }
 
