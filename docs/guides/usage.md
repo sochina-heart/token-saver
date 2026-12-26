@@ -102,7 +102,13 @@ tail -n 1 ~/.cache/token-saver/proxy.jsonl | jq \
 tks recall <id>
 ```
 
-每次被采纳的压缩改写都会把原文保存在 `~/.cache/token-saver/recall/<id>.txt`，并把 id 写入 JSONL 的 `tool_results[].recall_id`（没有省略标记时不改输出文本）；可用 `TOKEN_SAVER_RECALL_DIR` 覆盖目录。归档超过 500 条或 64MB 时按修改时间清理最旧的，收敛到最多 400 条且不超过 48MB。
+每次被采纳的压缩改写都会把原文保存在 `~/.cache/token-saver/recall/<id>.txt`，并把 id 写入 JSONL 的 `tool_results[].recall_id`（没有省略标记时不改输出文本）；可用 `TOKEN_SAVER_RECALL_DIR` 覆盖目录。归档超过 14 天会清理；超过 500 条或 64MB 时按修改时间清理最旧的，收敛到最多 400 条且不超过 48MB。需要立即清空时执行：
+
+```bash
+tks recall --purge --yes
+```
+
+只删除归档 `.txt` 文件并输出清理条数/字节数。
 
 ## 查看 CLI 帮助
 

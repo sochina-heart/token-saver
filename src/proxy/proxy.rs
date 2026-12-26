@@ -559,8 +559,33 @@ pub(super) fn savings_reach_threshold(raw_len: usize, new_len: usize) -> bool {
     raw_len.saturating_sub(new_len) >= MIN_SAVED_CHARS
 }
 
-fn needs_recall_hint(text: &str) -> bool {
-    text.contains("... omitted ") || text.contains("... +")
+fn has_digit_marker(line: &str, needle: &str, suffix: &str) -> bool {
+    let mut rest = line;
+    while let Some(pos) = rest.find(needle) {
+        let after = &rest[pos + needle.len()..];
+        let digits = after.bytes().take_while(|b| b.is_ascii_digit()).count();
+        if digits > 0 {
+            let tail = &after[digits..];
+            if let Some(rest) = tail.strip_prefix(suffix) {
+                let boundary = rest
+                    .chars()
+                    .next()
+                    .map(|c| !c.is_ascii_alphanumeric() && c != '_')
+                    .unwrap_or(true);
+                if boundary {
+                    return true;
+                }
+            }
+        }
+        rest = after;
+    }
+    false
+}
+
+pub(super) fn has_omission_marker(text: &str) -> bool {
+    text.lines().any(|line| {
+        has_digit_marker(line, "... omitted ", " lines") || has_digit_marker(line, "... +", " more")
+    })
 }
 
 /// Archive the original output for every accepted rewrite. When the compacted
@@ -575,7 +600,7 @@ pub(super) fn archive_compaction(raw: &str, compacted: String) -> (String, Strin
             return (compacted, String::new());
         }
     };
-    if !needs_recall_hint(&compacted) {
+    if !has_omission_marker(&compacted) {
         return (compacted, id);
     }
     let hint = format!("\n[token-saver recall: tks recall {}]", id);

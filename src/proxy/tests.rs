@@ -886,6 +886,20 @@ fn recall_hint_is_added_only_for_truncated_output_with_saving_room() {
 }
 
 #[test]
+fn omission_markers_require_digits_and_expected_suffix() {
+    assert!(has_omission_marker("... omitted 20 lines ...\nfoo"));
+    assert!(has_omission_marker("\t... +40 more commits\n"));
+    assert!(has_omission_marker("- ... +7 more failures"));
+    assert!(has_omission_marker("... omitted 1 lines ..."));
+    assert!(!has_omission_marker("... omitted many lines"));
+    assert!(!has_omission_marker("... omitted 20 line"));
+    assert!(!has_omission_marker("... + more commits"));
+    assert!(!has_omission_marker("... +40 fewer commits"));
+    assert!(!has_omission_marker("text ... + other prose"));
+    assert!(!has_omission_marker("... omitted 20 linesx"));
+}
+
+#[test]
 fn accepted_rewrite_records_recall_id_and_archives_original() {
     let p = new_test_proxy("https://example.com");
     let raw = git_status_output();

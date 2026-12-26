@@ -9,6 +9,7 @@ static STORE_LOCK: Mutex<()> = Mutex::new(());
 const KEEP_ENTRIES: usize = 400;
 const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 const KEEP_TOTAL_BYTES: u64 = 48 * 1024 * 1024;
+const MAX_AGE_SECS: u64 = 14 * 24 * 60 * 60;
 
 pub fn default_dir() -> PathBuf {
     if let Ok(value) = std::env::var("TOKEN_SAVER_RECALL_DIR") {
@@ -103,6 +104,10 @@ fn lock_dir(dir: &Path) -> Result<fs::File, String> {
 }
 
 fn prune(dir: &Path) {
+    prune_at(dir, SystemTime::now());
+}
+
+fn prune_at(dir: &Path, now: SystemTime) {
     let Ok(entries) = fs::read_dir(dir) else {
         return;
     };
@@ -115,6 +120,13 @@ fn prune(dir: &Path) {
             Some((modified, meta.len() as usize, e.path()))
         })
         .collect();
+    files.retain(|(modified, _, path)| {
+        let expired = now
+            .duration_since(*modified)
+            .map(|age| age.as_secs() >= MAX_AGE_SECS)
+            .unwrap_or(false);
+        !(expired && fs::remove_file(path).is_ok())
+    });
     let total: usize = files.iter().map(|(_, len, _)| *len).sum();
     if files.len() <= MAX_ENTRIES && total as u64 <= MAX_TOTAL_BYTES {
         return;
@@ -131,6 +143,29 @@ fn prune(dir: &Path) {
             bytes_left = bytes_left.saturating_sub(len);
         }
     }
+}
+
+pub fn purge_in(dir: &Path) -> Result<(usize, usize), String> {
+    if !dir.exists() {
+        return Ok((0, 0));
+    }
+    let _process_lock = STORE_LOCK.lock().unwrap_or_else(|p| p.into_inner());
+    let _dir_lock = lock_dir(dir)?;
+    let entries = fs::read_dir(dir).map_err(|e| format!("cannot read {}: {}", dir.display(), e))?;
+    let mut removed = 0usize;
+    let mut bytes = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|x| x.to_str()) != Some("txt") {
+            continue;
+        }
+        let len = entry.metadata().map(|m| m.len() as usize).unwrap_or(0);
+        if fs::remove_file(&path).is_ok() {
+            removed += 1;
+            bytes += len;
+        }
+    }
+    Ok((removed, bytes))
 }
 
 pub fn store_in(dir: &Path, raw: &str) -> Result<String, String> {
@@ -189,16 +224,58 @@ pub fn load(id: &str) -> Result<String, String> {
 pub fn run(args: &[String]) -> i32 {
     if args.iter().any(|a| a == "-h" || a == "--help") {
         eprintln!(
-            "Show the original tool output stored for a token-saver recall id.\n\nUsage:\n  {} recall <id>\n\nRecall ids appear in truncated compacted outputs as\n  [token-saver recall: tks recall <id>]",
+            "Show the original tool output stored for a token-saver recall id.\n\nUsage:\n  {} recall <id>\n  {} recall --purge --yes\n\nRecall ids appear in truncated compacted outputs as\n  [token-saver recall: tks recall <id>]",
+            crate::invoked_name(),
             crate::invoked_name()
         );
         return 0;
     }
-    if args.len() != 1 {
+    let mut purge = false;
+    let mut yes = false;
+    let mut ids: Vec<&str> = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--purge" => purge = true,
+            "--yes" => yes = true,
+            value if value.starts_with('-') => {
+                eprintln!("{}: unknown recall flag {}", crate::invoked_name(), value);
+                return 2;
+            }
+            value => ids.push(value),
+        }
+    }
+    if purge {
+        if !ids.is_empty() {
+            eprintln!("{}: recall --purge takes no id", crate::invoked_name());
+            return 2;
+        }
+        if !yes {
+            eprintln!("{}: recall --purge needs --yes", crate::invoked_name());
+            return 2;
+        }
+        return match purge_in(&default_dir()) {
+            Ok((files, bytes)) => {
+                println!("Recall archive purged: {} files, {} bytes.", files, bytes);
+                0
+            }
+            Err(e) => {
+                eprintln!("{}: {}", crate::invoked_name(), e);
+                1
+            }
+        };
+    }
+    if yes {
+        eprintln!(
+            "{}: --yes is only valid with --purge",
+            crate::invoked_name()
+        );
+        return 2;
+    }
+    if ids.len() != 1 {
         eprintln!("{}: recall needs exactly one id", crate::invoked_name());
         return 2;
     }
-    match load(&args[0]) {
+    match load(ids[0]) {
         Ok(raw) => {
             let mut out = io::stdout().lock();
             if out.write_all(raw.as_bytes()).is_err() || out.flush().is_err() {
@@ -345,5 +422,56 @@ mod tests {
         let left = fs::read_dir(&dir).unwrap().count();
         assert_eq!(left, KEEP_ENTRIES);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_expires_entries_after_ttl() {
+        let dir = temp_dir();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("0000000000000001.txt"), "old").unwrap();
+        fs::write(dir.join("0000000000000002.txt"), "old").unwrap();
+        let now = SystemTime::now();
+        prune_at(&dir, now);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 2);
+        let future = now + std::time::Duration::from_secs(MAX_AGE_SECS + 1);
+        prune_at(&dir, future);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn purge_removes_only_txt_entries_and_reports_totals() {
+        let dir = temp_dir();
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("aaaaaaaaaaaaaaaa.txt"), "one").unwrap();
+        fs::write(dir.join("bbbbbbbbbbbbbbbb.txt"), "three").unwrap();
+        fs::write(dir.join(".lock"), "").unwrap();
+        fs::write(dir.join("keep.json"), "{}").unwrap();
+        let (files, bytes) = purge_in(&dir).unwrap();
+        assert_eq!(files, 2);
+        assert_eq!(bytes, 8);
+        assert!(!dir.join("aaaaaaaaaaaaaaaa.txt").exists());
+        assert!(!dir.join("bbbbbbbbbbbbbbbb.txt").exists());
+        assert!(dir.join(".lock").exists());
+        assert!(dir.join("keep.json").exists());
+        assert_eq!(purge_in(&dir).unwrap(), (0, 0));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn purge_missing_dir_is_noop() {
+        let dir = temp_dir();
+        assert_eq!(purge_in(&dir).unwrap(), (0, 0));
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn cli_rejects_unsafe_purge_forms_and_unknown_flags() {
+        let args = |items: &[&str]| items.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        assert_eq!(run(&args(&["--purge"])), 2);
+        assert_eq!(run(&args(&["--purge", "abc", "--yes"])), 2);
+        assert_eq!(run(&args(&["--yes", "abc"])), 2);
+        assert_eq!(run(&args(&["--nope", "abc"])), 2);
+        assert_eq!(run(&args(&[])), 2);
     }
 }

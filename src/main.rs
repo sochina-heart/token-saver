@@ -36,6 +36,7 @@ Usage:
   {name} env [flags]          print shell exports for agent base URLs
   {name} gain [flags]         show token savings summary and history
   {name} recall <id>         print original output saved for a recall id
+  {name} recall --purge --yes  delete all archived recall outputs
   {name} --version            print version
 
 Examples:

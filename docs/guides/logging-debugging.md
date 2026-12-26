@@ -11,7 +11,7 @@
 
 历史轮次里已经出现过的工具结果不会重新压缩、不会重新记日志，也不会重新转储。若某会话先前有 prompt cache 命中、随后在压缩请求上连续两次大 prompt 零命中，该会话 600 秒内会跳过压缩并原样透传；状态在内存中，重启清空。
 
-每次被采纳的压缩改写都会把原文写入 `~/.cache/token-saver/recall/` 并在 `tool_results[].recall_id` 记录 id（`TOKEN_SAVER_RECALL_DIR` 可覆盖，Unix 文件 0600、目录 0700，超过 500 条或 64MB 时清理最旧到 400 条 / 48MB 内）。截断输出带有省略标记且仍满足节省阈值时，还会在末尾追加 `[token-saver recall: tks recall <id>]`，该提示计入 `compacted_chars`。
+每次被采纳的压缩改写都会把原文写入 `~/.cache/token-saver/recall/` 并在 `tool_results[].recall_id` 记录 id（`TOKEN_SAVER_RECALL_DIR` 可覆盖，Unix 文件 0600、目录 0700；14 天过期，超过 500 条或 64MB 时清理最旧到 400 条 / 48MB 内；`tks recall --purge --yes` 可立即清空）。截断输出带有省略标记且仍满足节省阈值时，还会在末尾追加 `[token-saver recall: tks recall <id>]`，该提示计入 `compacted_chars`。
 
 ## 固定上游并开启调试转储
 
