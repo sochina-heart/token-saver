@@ -78,6 +78,8 @@ tks gain
 | [Prompt cache 历史冻结与命中率指标](docs/plans/2026-12-26-prompt-cache-freeze-and-hit-rate.md) | 只压新轮输出、冻结历史字节并记录命中率 |
 | [Prompt cache 改写阈值与会话熔断](docs/plans/2026-12-26-prompt-cache-threshold-and-breaker.md) | 小收益不改写、命中异常时会话级回退透传（无模型调用） |
 | [截断输出原文回取](docs/plans/2026-12-26-recall-truncated-output.md) | 全量归档原文与 `recall_id`，回取/清理/过期、严格省略标记与失败回退 |
+| [gain --failures 错误回退统计](docs/plans/2026-12-27-gain-failures-error-fallback.md) | 在失败统计中单独汇总 `<compactor>/error` 与 `recall_failed` 回退 |
+| [压缩器 panic 兜底](docs/plans/2026-12-27-compactor-panic-fallback.md) | 压缩器匹配或压缩 panic 时回退原文并记 `<compactor>/error` |
 | [版本说明](docs/release-notes.md) | 当前版本内容与版本号规则 |
 
 ## 许可证

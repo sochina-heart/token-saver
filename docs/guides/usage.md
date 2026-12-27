@@ -49,7 +49,7 @@ tks gain --format csv
 | `-t`, `--tier <TIER>` | 配额档位：`pro` / `5x` / `20x`，默认 `20x` |
 | `-d` / `-w` / `-m` / `-a` | 按日 / 周 / 月分别展示，或一次展示全部 |
 | `-f`, `--format <FORMAT>` | 输出格式：`text` / `json` / `csv`，默认 `text` |
-| `-F`, `--failures` | 显示透传（未压缩）的工具结果 |
+| `-F`, `--failures` | 显示透传（未压缩）及错误回退（`<compactor>/error`、`recall_failed`）的工具结果统计 |
 | `--by-method` / `--by-rule` / `--by-layer` | 按压缩器名（`compactor`）或工具名（`tool_name`）分组汇总 |
 | `--reset` | 清空 `proxy.jsonl`；非交互环境需同时传 `--yes` |
 | `--watch` | 终端里每 2 秒刷新；非终端自动退回静态文本视图 |

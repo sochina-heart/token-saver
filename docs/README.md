@@ -24,6 +24,7 @@
 | [Prompt cache 历史冻结与命中率指标](plans/2026-12-26-prompt-cache-freeze-and-hit-rate.md) | 只压新轮工具输出、旧历史字节冻结，并记录上游 prompt cache 命中率 |
 | [Prompt cache 改写阈值与会话熔断](plans/2026-12-26-prompt-cache-threshold-and-breaker.md) | 小收益不改写；缓存命中异常时会话级临时回退透传（无模型调用） |
 | [截断输出原文回取](plans/2026-12-26-recall-truncated-output.md) | 全量归档原文与 `recall_id`，回取/清理/过期、严格省略标记与归档失败回退原文（`recall_error`） |
+| [压缩器 panic 兜底](plans/2026-12-27-compactor-panic-fallback.md) | 压缩器匹配或压缩 panic 时回退原文并记 `<compactor>/error` |
 
 ## 发布
 
