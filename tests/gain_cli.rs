@@ -514,6 +514,66 @@ fn gain_attribution_and_failures() {
     let parsed: Value = serde_json::from_str(&stdout_of(&empty_failures_json)).unwrap();
     assert_eq!(parsed["total"], 0);
     assert_eq!(parsed["by_command"].as_array().unwrap().len(), 0);
+    assert_eq!(parsed["error_fallback_total"], 0);
+    assert_eq!(
+        parsed["error_fallback_by_compactor"]
+            .as_array()
+            .unwrap()
+            .len(),
+        0
+    );
+}
+
+#[test]
+fn gain_failures_reports_error_fallbacks() {
+    let home = temp_home("error-fallbacks");
+    let now = Local::now().timestamp();
+    write_log_lines(
+        &home,
+        &[entry_json(
+            now,
+            "/w",
+            vec![
+                result("r1", "Bash", "git status", 100, 100, "git_status/error"),
+                result("r2", "Bash", "pytest", 100, 100, "recall_failed"),
+                result("r3", "Bash", "pytest", 100, 100, "recall_failed"),
+                result("r4", "Bash", "git diff", 100, 100, "passthrough"),
+                result("r5", "Bash", "git log", 400, 100, "git_log"),
+            ],
+        )],
+    );
+
+    let out = run_gain(&home, &["--failures"]);
+    assert_ok(&out);
+    let text = stdout_of(&out);
+    assert!(text.contains("Total passthrough"), "{}", text);
+    assert!(text.contains("1x"), "{}", text);
+    assert!(text.contains("Error Fallback Tool Results"), "{}", text);
+    assert!(text.contains("Total error fallback"), "{}", text);
+    assert!(text.contains("3"), "{}", text);
+    assert!(
+        text.contains("2x  recall_failed") && text.contains("1x  git_status/error"),
+        "{}",
+        text
+    );
+    assert!(
+        text.contains("git status  [git_status/error]") && text.contains("pytest  [recall_failed]"),
+        "{}",
+        text
+    );
+    assert!(!text.contains("git log"), "{}", text);
+
+    let out_json = run_gain(&home, &["--failures", "--format", "json"]);
+    assert_ok(&out_json);
+    let parsed: Value = serde_json::from_str(&stdout_of(&out_json)).unwrap();
+    assert_eq!(parsed["total"], 1);
+    assert_eq!(parsed["error_fallback_total"], 3);
+    let rows = parsed["error_fallback_by_compactor"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_eq!(rows[0]["name"], "recall_failed");
+    assert_eq!(rows[0]["count"], 2);
+    assert_eq!(rows[1]["name"], "git_status/error");
+    assert_eq!(rows[1]["count"], 1);
 }
 
 #[test]

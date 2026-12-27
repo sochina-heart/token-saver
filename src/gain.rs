@@ -263,7 +263,7 @@ fn print_usage() {
     eprintln!("  -m, --monthly          Show monthly breakdown");
     eprintln!("  -a, --all              Show daily, weekly, and monthly breakdowns");
     eprintln!("  -f, --format <FORMAT>  Output format: text, json, csv [default: text]");
-    eprintln!("  -F, --failures         Show passthrough tool results");
+    eprintln!("  -F, --failures         Show passthrough and error-fallback tool results");
     eprintln!("      --by-method        Savings by compactor");
     eprintln!("      --by-rule          Savings by matched compactor rule");
     eprintln!("      --by-layer         Savings by tool name");
@@ -888,45 +888,90 @@ fn print_quota(t: &Totals, tier: &str) {
     outln!();
 }
 
+const RECALL_FAILED_COMPACTOR: &str = "recall_failed";
+
+fn is_error_fallback(compactor: &str) -> bool {
+    compactor == RECALL_FAILED_COMPACTOR || compactor.ends_with("/error")
+}
+
 fn render_failures(samples: &[Sample], args: &GainArgs) -> Result<(), String> {
     let failed: Vec<Sample> = samples
         .iter()
         .filter(|s| s.compactor == "passthrough")
         .cloned()
         .collect();
+    let error_fallbacks: Vec<Sample> = samples
+        .iter()
+        .filter(|s| is_error_fallback(&s.compactor))
+        .cloned()
+        .collect();
     if args.format == "json" {
         let rows = group_by(&failed, |s| s.command.clone());
+        let mut error_rows = group_by(&error_fallbacks, |s| s.compactor.clone());
+        error_rows.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
         outln!(
             "{}",
             serde_json::to_string_pretty(&serde_json::json!({
                 "total": failed.len(),
                 "by_command": rows,
+                "error_fallback_total": error_fallbacks.len(),
+                "error_fallback_by_compactor": error_rows,
             }))
             .map_err(|e| e.to_string())?
         );
         return Ok(());
     }
-    if failed.is_empty() {
+    if failed.is_empty() && error_fallbacks.is_empty() {
         outln!("No passthrough tool results recorded.");
+        outln!("No error fallback tool results recorded.");
         return Ok(());
     }
-    outln!("Passthrough Tool Results");
+    if !failed.is_empty() {
+        outln!("Passthrough Tool Results");
+        outln!("{}", "═".repeat(60));
+        print_kpi("Total passthrough", failed.len().to_string());
+        outln!();
+        outln!("Top Commands (by frequency)");
+        outln!("{}", "─".repeat(60));
+        let mut rows = group_by(&failed, |s| s.command.clone());
+        rows.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
+        for row in rows.iter().take(TOP_COMMANDS) {
+            outln!("  {:>4}x  {}", row.count, row.name);
+        }
+        outln!();
+        outln!("Recent Passthrough (last 10)");
+        outln!("{}", "─".repeat(60));
+        let start = failed.len().saturating_sub(HISTORY_LIMIT);
+        for s in &failed[start..] {
+            outln!("  {}", s.command);
+        }
+        outln!();
+    } else {
+        outln!("No passthrough tool results recorded.");
+        outln!();
+    }
+    outln!("Error Fallback Tool Results");
     outln!("{}", "═".repeat(60));
-    print_kpi("Total passthrough", failed.len().to_string());
+    print_kpi("Total error fallback", error_fallbacks.len().to_string());
+    if error_fallbacks.is_empty() {
+        outln!();
+        outln!("No error fallback tool results recorded.");
+        return Ok(());
+    }
     outln!();
-    outln!("Top Commands (by frequency)");
+    outln!("By Compactor (by frequency)");
     outln!("{}", "─".repeat(60));
-    let mut rows = group_by(&failed, |s| s.command.clone());
+    let mut rows = group_by(&error_fallbacks, |s| s.compactor.clone());
     rows.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
     for row in rows.iter().take(TOP_COMMANDS) {
         outln!("  {:>4}x  {}", row.count, row.name);
     }
     outln!();
-    outln!("Recent Passthrough (last 10)");
+    outln!("Recent Error Fallbacks (last 10)");
     outln!("{}", "─".repeat(60));
-    let start = failed.len().saturating_sub(HISTORY_LIMIT);
-    for s in &failed[start..] {
-        outln!("  {}", s.command);
+    let start = error_fallbacks.len().saturating_sub(HISTORY_LIMIT);
+    for s in &error_fallbacks[start..] {
+        outln!("  {}  [{}]", s.command, s.compactor);
     }
     Ok(())
 }
@@ -1296,6 +1341,15 @@ mod tests {
         let fallback = command_key(&tr("Bash", &compound, "x"));
         assert_eq!(fallback.chars().count(), 40);
         assert!(fallback.ends_with('…'));
+    }
+
+    #[test]
+    fn error_fallback_compactors_are_recognized() {
+        assert!(is_error_fallback("recall_failed"));
+        assert!(is_error_fallback("git_status/error"));
+        assert!(!is_error_fallback("passthrough"));
+        assert!(!is_error_fallback("git_status"));
+        assert!(!is_error_fallback("error"));
     }
 
     #[test]
