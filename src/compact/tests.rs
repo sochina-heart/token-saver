@@ -131,6 +131,51 @@ fn registry_first_match_wins() {
     assert!(!res.changed);
 }
 
+struct PanicInCompactCompactor;
+
+impl Compactor for PanicInCompactCompactor {
+    fn name(&self) -> &'static str {
+        "panic_compact"
+    }
+    fn matches(&self, _tool_name: &str, _tool_input: &ToolInput) -> bool {
+        true
+    }
+    fn compact(&self, _raw: &str, _ctx: &Context) -> std::result::Result<String, String> {
+        panic!("synthetic compact panic")
+    }
+}
+
+struct PanicInMatchesCompactor;
+
+impl Compactor for PanicInMatchesCompactor {
+    fn name(&self) -> &'static str {
+        "panic_match"
+    }
+    fn matches(&self, _tool_name: &str, _tool_input: &ToolInput) -> bool {
+        panic!("synthetic matches panic")
+    }
+    fn compact(&self, _raw: &str, _ctx: &Context) -> std::result::Result<String, String> {
+        Ok("unreachable".to_string())
+    }
+}
+
+#[test]
+fn registry_panicking_compactor_falls_back_to_raw() {
+    let raw = "raw output\n";
+
+    let r = Registry::new(vec![Box::new(PanicInCompactCompactor)]);
+    let res = r.compact("Bash", &ToolInput::new(), raw);
+    assert_eq!(res.output, raw);
+    assert_eq!(res.compactor_name, "panic_compact/error");
+    assert!(!res.changed);
+
+    let r = Registry::new(vec![Box::new(PanicInMatchesCompactor)]);
+    let res = r.compact("Bash", &ToolInput::new(), raw);
+    assert_eq!(res.output, raw);
+    assert_eq!(res.compactor_name, "panic_match/error");
+    assert!(!res.changed);
+}
+
 #[test]
 fn registry_passthrough_and_errors() {
     let r = Registry::default_registry();

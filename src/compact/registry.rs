@@ -85,30 +85,41 @@ impl Registry {
     }
 
     /// Compact tries each compactor in order. First match wins.
-    /// On error → passthrough with warning log.
+    /// On error or panic → passthrough with warning log.
     pub fn compact(&self, tool_name: &str, tool_input: &ToolInput, raw: &str) -> Result {
-        if self.level.is_off() {
-            return passthrough(raw);
-        }
-        if tool_name == "Bash"
-            && super::compound::command_uses_rtk(&super::match_cmd::extract_command_str(tool_input))
-        {
-            return passthrough(raw);
-        }
+        let guarded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            if self.level.is_off() {
+                return passthrough(raw);
+            }
+            if tool_name == "Bash"
+                && super::compound::command_uses_rtk(super::match_cmd::extract_command_str(
+                    tool_input,
+                ))
+            {
+                return passthrough(raw);
+            }
 
-        let ctx = Context {
-            tool_name: tool_name.to_string(),
-            tool_input: tool_input.clone(),
-            level: self.level,
-        };
-        if let Some(res) = self.compact_with_known(tool_name, tool_input, raw, &ctx) {
-            return res;
-        }
-        if let Some(res) = self.compact_compound(tool_name, tool_input, raw) {
-            return res;
-        }
+            let ctx = Context {
+                tool_name: tool_name.to_string(),
+                tool_input: tool_input.clone(),
+                level: self.level,
+            };
+            if let Some(res) = self.compact_with_known(tool_name, tool_input, raw, &ctx) {
+                return res;
+            }
+            if let Some(res) = self.compact_compound(tool_name, tool_input, raw) {
+                return res;
+            }
 
-        self.compact_unmatched(tool_name, tool_input, raw)
+            self.compact_unmatched(tool_name, tool_input, raw)
+        }));
+        match guarded {
+            Ok(res) => res,
+            Err(_) => {
+                eprintln!("compactor panicked (passthrough)");
+                error_fallback(raw, "compact")
+            }
+        }
     }
 
     fn compact_with_known(
@@ -119,30 +130,34 @@ impl Registry {
         ctx: &Context,
     ) -> Option<Result> {
         for c in &self.compactors {
-            if !c.matches(tool_name, tool_input) {
-                continue;
-            }
-            return Some(match c.compact(raw, ctx) {
-                Err(err) => {
-                    eprintln!("compactor {} error: {} (passthrough)", c.name(), err);
-                    Result {
-                        output: raw.to_string(),
-                        compactor_name: format!("{}/error", c.name()),
-                        changed: false,
-                    }
+            let guarded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                if !c.matches(tool_name, tool_input) {
+                    return None;
                 }
-                Ok(mut out) => {
+                Some(c.compact(raw, ctx))
+            }));
+            match guarded {
+                Ok(None) => continue,
+                Err(_) => {
+                    eprintln!("compactor {} panicked (passthrough)", c.name());
+                    return Some(error_fallback(raw, c.name()));
+                }
+                Ok(Some(Err(err))) => {
+                    eprintln!("compactor {} error: {} (passthrough)", c.name(), err);
+                    return Some(error_fallback(raw, c.name()));
+                }
+                Ok(Some(Ok(mut out))) => {
                     if out.len() > raw.len() {
                         out = raw.to_string();
                     }
                     let changed = out != raw;
-                    Result {
+                    return Some(Result {
                         output: out,
                         compactor_name: c.name().to_string(),
                         changed,
-                    }
+                    });
                 }
-            });
+            }
         }
         None
     }
@@ -233,6 +248,14 @@ fn passthrough(raw: &str) -> Result {
     Result {
         output: raw.to_string(),
         compactor_name: "passthrough".to_string(),
+        changed: false,
+    }
+}
+
+fn error_fallback(raw: &str, compactor: &str) -> Result {
+    Result {
+        output: raw.to_string(),
+        compactor_name: format!("{}/error", compactor),
         changed: false,
     }
 }
