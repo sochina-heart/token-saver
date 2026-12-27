@@ -10,7 +10,8 @@
   "port": 8081,
   "verbose": false,
   "dump_dir": "",
-  "level": 2
+  "level": 2,
+  "codex_auth": false
 }
 ```
 
@@ -19,12 +20,13 @@
 - `verbose`：打印请求转发日志。
 - `dump_dir`：调试目录，非空时保存当轮工具输出的原始内容、压缩后内容和元信息。
 - `level`：压缩级别，`0` 到 `4`，默认 `2`。数字越大保留越少。`0` 全部透传；`1` 使用更宽松的上限；`2` 保持当前默认阈值；`3` 收紧上限，并对未匹配的 Bash 日志做 ANSI / 进度条 / 相邻重复行清理；`4` 在 `3` 的基础上截断未匹配的超长 Bash 日志。`cat` / `sed` / `nl` / `head`、源码 `tail`、抽不出命令的 `exec`、普通 MCP 业务结果在各级都保持透传。
-- 请求体上限：`32MB`。超过上限的请求返回 `400`，不会转发到上游。
+- `codex_auth`：是否允许代理读取 `$CODEX_HOME/auth.json`（默认 `~/.codex/auth.json`）并将 Codex 订阅令牌附加到 Codex 上游请求，默认 `false`。开启后也可用 `--codex-auth` 覆盖。
+- 请求体上限：`32MB`。超过上限的请求返回 `400`，解压后超过上限的 zstd 请求返回 `413`，不会转发到上游。
 
 常用 CLI 参数：
 
 ```text
-token-saver [--config PATH] [--port PORT] [--upstream URL] [--verbose] [--dump-compacted DIR] [--level N]
+token-saver [--config PATH] [--port PORT] [--upstream URL] [--verbose] [--dump-compacted DIR] [--level N] [--codex-auth]
 token-saver env [--host HOST] [--port PORT] [--config PATH]
 token-saver gain [flags]
 token-saver --version
@@ -32,7 +34,7 @@ token-saver --version
 
 `tks` 是 `token-saver` 的短别名，上面这些命令都可以写成 `tks ...`，例如 `tks gain`。
 
-Codex 订阅登录的用户信息会尝试从 `$CODEX_HOME/auth.json`（默认 `~/.codex/auth.json`）读取。
+Codex 订阅登录的用户信息会在开启 `codex_auth` / `--codex-auth` 后从 `$CODEX_HOME/auth.json`（默认 `~/.codex/auth.json`）读取；默认关闭，避免本机任意调用方借用订阅凭据。
 
 ---
 

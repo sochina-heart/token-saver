@@ -25,6 +25,7 @@ fn new_test_proxy_with_logger(upstream: &str) -> (Proxy, Arc<Logger>) {
         logger: logger.clone(),
         registry: Arc::new(Registry::default_registry()),
         dump_dir: String::new(),
+        codex_auth: false,
     });
     p.codex_auth = None;
     (p, logger)
@@ -44,6 +45,7 @@ fn new_test_proxy_at_level(upstream: &str, level: i64) -> Proxy {
                 .with_level(crate::compact::CompressionLevel::parse_i64(level).unwrap()),
         ),
         dump_dir: String::new(),
+        codex_auth: false,
     });
     p.codex_auth = None;
     p
@@ -530,6 +532,55 @@ fn resolve_upstream_tests() {
         OPENAI_API
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn codex_auth_injection_is_opt_in() {
+    let mk = |enabled: bool| {
+        Proxy::new(Config {
+            upstream: String::new(),
+            verbose: false,
+            logger: Arc::new(Logger::in_memory()),
+            registry: Arc::new(Registry::default_registry()),
+            dump_dir: String::new(),
+            codex_auth: enabled,
+        })
+    };
+    let disabled = mk(false);
+    assert!(disabled.codex_auth.is_none());
+    assert_eq!(
+        disabled.resolve_upstream("/v1/responses", &HeaderMap::new()),
+        OPENAI_API
+    );
+}
+
+#[test]
+fn decode_request_body_is_bounded_and_validated() {
+    let data = br#"{"ok":true}"#;
+    let compressed = zstd::stream::encode_all(&data[..], 1).unwrap();
+    let decoded = decode_request_body(&compressed, "zstd")
+        .expect("decode ok")
+        .expect("zstd output");
+    assert_eq!(decoded, data);
+
+    assert!(decode_request_body(b"not zstd", "zstd").unwrap().is_none());
+    let oversized = vec![b'a'; MAX_REQUEST_BODY + 1];
+    let compressed = zstd::stream::encode_all(&oversized[..], 1).unwrap();
+    assert_eq!(
+        decode_request_body(&compressed, "zstd").unwrap_err(),
+        StatusCode::PAYLOAD_TOO_LARGE
+    );
+}
+
+#[test]
+fn unsafe_request_paths_are_rejected() {
+    assert!(is_safe_request_path("/v1/responses"));
+    assert!(is_safe_request_path("/backend-api/codex/responses"));
+    assert!(!is_safe_request_path("/v1/../admin"));
+    assert!(!is_safe_request_path("/v1/%2e%2e/admin"));
+    assert!(!is_safe_request_path("/v1/%2E%2E/admin"));
+    assert!(!is_safe_request_path("/v1\\..\\admin"));
+    assert!(!is_safe_request_path("relative"));
 }
 
 #[test]
@@ -1649,6 +1700,7 @@ fn malformed_json_returns_raw_and_entry_records_level() {
                 .with_level(crate::compact::CompressionLevel::parse_i64(3).unwrap()),
         ),
         dump_dir: String::new(),
+        codex_auth: false,
     };
     let mut p = Proxy::new(cfg);
     p.codex_auth = None;

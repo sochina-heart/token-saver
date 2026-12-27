@@ -9,6 +9,7 @@ pub struct Config {
     pub verbose: bool,
     pub dump_dir: String,
     pub level: i64,
+    pub codex_auth: bool,
 }
 
 impl Default for Config {
@@ -19,6 +20,7 @@ impl Default for Config {
             verbose: false,
             dump_dir: String::new(),
             level: crate::compact::level::DEFAULT_LEVEL as i64,
+            codex_auth: false,
         }
     }
 }

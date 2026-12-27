@@ -26,6 +26,12 @@
 | [截断输出原文回取](plans/2026-12-26-recall-truncated-output.md) | 全量归档原文与 `recall_id`，回取/清理/过期、严格省略标记与归档失败回退原文（`recall_error`） |
 | [压缩器 panic 兜底](plans/2026-12-27-compactor-panic-fallback.md) | 压缩器匹配或压缩 panic 时回退原文并记 `<compactor>/error` |
 
+## 安全与扫描
+
+| 文档 | 内容 |
+|---|---|
+| [代码扫描与安全扫描报告](cs/2026-12-27-code-security-scan.md) | 2026-12-27 扫描结果、已修复项与剩余可接受告警归档 |
+
 ## 发布
 
 | 文档 | 内容 |

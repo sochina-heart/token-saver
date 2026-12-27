@@ -1,5 +1,6 @@
 use chrono::Utc;
 use serde_json::json;
+use std::io::Write;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -16,7 +17,7 @@ pub fn dump_artifact(
     if p.cfg.dump_dir.is_empty() {
         return;
     }
-    if let Err(e) = std::fs::create_dir_all(&p.cfg.dump_dir) {
+    if let Err(e) = ensure_private_dir(Path::new(&p.cfg.dump_dir)) {
         if p.cfg.verbose {
             eprintln!("dump: mkdir {}: {}", p.cfg.dump_dir, e);
         }
@@ -93,8 +94,42 @@ fn short_call_id(id: &str) -> String {
     s
 }
 
+fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        if let Err(e) = builder.create(dir) {
+            if e.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(e);
+            }
+        }
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(dir)?;
+    Ok(())
+}
+
 fn write_dump(path: &Path, data: &[u8], verbose: bool) {
-    if let Err(e) = std::fs::write(path, data) {
+    let result = (|| -> std::io::Result<()> {
+        let mut options = std::fs::OpenOptions::new();
+        options.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(path)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+        }
+        file.write_all(data)
+    })();
+    if let Err(e) = result {
         if verbose {
             eprintln!("dump: write {}: {}", path.display(), e);
         }

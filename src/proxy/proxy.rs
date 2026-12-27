@@ -5,6 +5,7 @@ use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
+use std::io::Read;
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -22,7 +23,7 @@ use super::exec_js::{extract_exec_command, extract_mcp_command, is_mcp_remote_sh
 use super::json_rewrite::{rewrite_tool_outputs, OutputKind, OutputPatch};
 use super::session::{request_cwd, turn_index};
 
-const MAX_REQUEST_BODY: usize = 32 * 1024 * 1024;
+pub(super) const MAX_REQUEST_BODY: usize = 32 * 1024 * 1024;
 const MIN_SAVED_CHARS: usize = 16;
 const BELOW_THRESHOLD_COMPACTOR: &str = "below_threshold";
 const RECALL_FAILED_COMPACTOR: &str = "recall_failed";
@@ -37,6 +38,7 @@ pub struct Config {
     pub logger: Arc<Logger>,
     pub registry: Arc<Registry>,
     pub dump_dir: String,
+    pub codex_auth: bool,
 }
 
 pub struct Proxy {
@@ -52,10 +54,15 @@ impl Proxy {
             .timeout(std::time::Duration::from_secs(300))
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
+        let codex_auth = if cfg.codex_auth {
+            CodexAuthSource::new()
+        } else {
+            None
+        };
         Self {
             cfg,
             client,
-            codex_auth: CodexAuthSource::new(),
+            codex_auth,
             cache_guard: Arc::new(Mutex::new(CacheGuard::default())),
         }
     }
@@ -64,6 +71,9 @@ impl Proxy {
         let (parts, body) = req.into_parts();
         let method = parts.method.to_string();
         let path = parts.uri.path().to_string();
+        if !is_safe_request_path(&path) {
+            return error_response(StatusCode::BAD_REQUEST, "invalid request path");
+        }
         let query = parts.uri.query().unwrap_or("").to_string();
         let headers = parts.headers;
 
@@ -90,7 +100,17 @@ impl Proxy {
             .get("content-encoding")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("");
-        let decoded_body = decode_request_body(&body_bytes, content_encoding);
+        let decoded_body = match decode_request_body(&body_bytes, content_encoding) {
+            Ok(v) => v,
+            Err(status) => {
+                let msg = if status == StatusCode::PAYLOAD_TOO_LARGE {
+                    "decompressed request body exceeds limit"
+                } else {
+                    "failed to decode request body"
+                };
+                return error_response(status, msg);
+            }
+        };
         let request_body = decoded_body.as_deref().unwrap_or(&body_bytes);
         let (new_body, entry) = self.process_request(request_body, &method, &path, content_type);
 
@@ -645,11 +665,42 @@ pub(super) fn cache_session_key(req: &Value, cwd: &str) -> String {
     }
 }
 
-fn decode_request_body(body: &[u8], content_encoding: &str) -> Option<Vec<u8>> {
+pub(super) fn decode_request_body(
+    body: &[u8],
+    content_encoding: &str,
+) -> Result<Option<Vec<u8>>, StatusCode> {
     match content_encoding.trim().to_ascii_lowercase().as_str() {
-        "zstd" => zstd::stream::decode_all(body).ok(),
-        _ => None,
+        "zstd" => {
+            let decoder = match zstd::stream::read::Decoder::new(body) {
+                Ok(d) => d,
+                Err(_) => return Ok(None),
+            };
+            let mut out = Vec::new();
+            if decoder
+                .take(MAX_REQUEST_BODY as u64 + 1)
+                .read_to_end(&mut out)
+                .is_err()
+            {
+                return Ok(None);
+            }
+            if out.len() > MAX_REQUEST_BODY {
+                return Err(StatusCode::PAYLOAD_TOO_LARGE);
+            }
+            Ok(Some(out))
+        }
+        _ => Ok(None),
     }
+}
+
+pub(super) fn is_safe_request_path(path: &str) -> bool {
+    if !path.starts_with('/') || path.bytes().any(|b| b == b'\\' || b < 0x20 || b == 0x7f) {
+        return false;
+    }
+    if path.split('/').any(|seg| seg == "." || seg == "..") {
+        return false;
+    }
+    let lower = path.to_ascii_lowercase();
+    !(lower.contains("%2e") || lower.contains("%2f") || lower.contains("%5c"))
 }
 
 fn error_response(status: StatusCode, msg: &str) -> Response {

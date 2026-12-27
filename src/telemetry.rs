@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use std::fs::{File, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -105,6 +105,46 @@ struct Inner {
     captured: Option<Vec<Entry>>,
 }
 
+fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
+        let mut builder = std::fs::DirBuilder::new();
+        builder.recursive(true).mode(0o700);
+        if let Err(e) = builder.create(dir) {
+            if e.kind() != std::io::ErrorKind::AlreadyExists {
+                return Err(e);
+            }
+        }
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir_all(dir)?;
+    Ok(())
+}
+
+fn open_private_log(path: &Path, truncate: bool) -> std::io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).write(true);
+    if truncate {
+        options.truncate(true);
+    } else {
+        options.append(true);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options.open(path)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = file.set_permissions(std::fs::Permissions::from_mode(0o600));
+    }
+    Ok(file)
+}
+
 pub fn log_path() -> PathBuf {
     match std::env::var_os("HOME") {
         Some(home) if !home.is_empty() => PathBuf::from(home)
@@ -138,15 +178,9 @@ pub fn load_entries() -> Result<Vec<Entry>, String> {
 pub fn reset_log() -> Result<(), String> {
     let path = log_path();
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir)
-            .map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
+        ensure_private_dir(dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
     }
-    std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(&path)
-        .map_err(|e| format!("cannot reset {}: {}", path.display(), e))?;
+    open_private_log(&path, true).map_err(|e| format!("cannot reset {}: {}", path.display(), e))?;
     Ok(())
 }
 
@@ -174,10 +208,10 @@ impl Logger {
     pub fn new() -> Self {
         let path = log_path();
         if let Some(dir) = path.parent() {
-            let _ = std::fs::create_dir_all(dir);
+            let _ = ensure_private_dir(dir);
         }
 
-        let file = match OpenOptions::new().create(true).append(true).open(&path) {
+        let file = match open_private_log(&path, false) {
             Ok(f) => Some(f),
             Err(e) => {
                 eprintln!("warning: cannot open log file {}: {}", path.display(), e);

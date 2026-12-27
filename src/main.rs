@@ -41,6 +41,7 @@ Usage:
 
 Examples:
   {name} --port 8081
+  {name} --codex-auth --port 8081
   eval \"$({name} env --port 8081)\"
   {name} gain
 
@@ -73,6 +74,7 @@ async fn main() {
     let mut upstream: Option<String> = None;
     let mut verbose: Option<bool> = None;
     let mut dump_dir: Option<String> = None;
+    let mut codex_auth: Option<bool> = None;
     let mut level: Option<i64> = None;
     let mut show_version = false;
 
@@ -177,6 +179,17 @@ async fn main() {
                 };
                 dump_dir = Some(v);
             }
+            "codex-auth" => {
+                let v = match bool_value(inline_val) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        eprintln!("token-saver: {}", e);
+                        print_usage();
+                        exit(2);
+                    }
+                };
+                codex_auth = Some(v);
+            }
             "version" => {
                 show_version = match bool_value(inline_val) {
                     Ok(v) => v,
@@ -229,6 +242,9 @@ async fn main() {
     if let Some(d) = dump_dir {
         cfg.dump_dir = d;
     }
+    if let Some(v) = codex_auth {
+        cfg.codex_auth = v;
+    }
     if let Some(n) = level {
         cfg.level = n;
     }
@@ -248,6 +264,7 @@ async fn main() {
         logger: logger.clone(),
         registry,
         dump_dir: cfg.dump_dir.clone(),
+        codex_auth: cfg.codex_auth,
     }));
 
     let state = AppState {
@@ -376,6 +393,11 @@ fn run_env(args: &[String]) -> i32 {
                         return 2;
                     }
                 };
+                if !is_valid_host(&v) {
+                    eprintln!("token-saver: invalid host {:?}", v);
+                    env_usage();
+                    return 2;
+                }
                 host = v;
             }
             "port" => {
@@ -447,8 +469,44 @@ pub fn env_exports(host: &str, port: i64) -> String {
     let base = format!("http://{}:{}", host_fmt, port);
     format!(
         "export ANTHROPIC_BASE_URL={}\nexport OPENAI_BASE_URL={}/v1\n",
-        base, base
+        shell_quote(&base),
+        shell_quote(&base)
     )
+}
+
+fn shell_quote(value: &str) -> String {
+    if value.bytes().all(|b| {
+        b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-' | b':' | b'/' | b'[' | b']')
+    }) {
+        value.to_string()
+    } else {
+        format!("'{}'", value.replace('\'', "'\\''"))
+    }
+}
+
+fn is_valid_host(host: &str) -> bool {
+    let raw = if host.starts_with('[') && host.ends_with(']') {
+        &host[1..host.len() - 1]
+    } else {
+        host
+    };
+    if raw.parse::<std::net::Ipv4Addr>().is_ok() || raw.parse::<std::net::Ipv6Addr>().is_ok() {
+        return true;
+    }
+    if host.starts_with('[') || host.ends_with(']') || raw.is_empty() || raw.len() > 253 {
+        return false;
+    }
+    let name = raw.strip_suffix('.').unwrap_or(raw);
+    !name.is_empty()
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
 }
 
 pub fn invoked_name() -> String {
@@ -468,6 +526,8 @@ pub fn invoked_name() -> String {
 
 fn print_usage() {
     eprint!("{}", USAGE.replace("{name}", &invoked_name()));
+    eprintln!("  -codex-auth");
+    eprintln!("        enable Codex subscription auth injection from auth.json (default false)");
     eprintln!("  -config string");
     eprintln!("        path to JSON config file");
     eprintln!("  -dump-compacted string");
@@ -499,5 +559,28 @@ mod tests {
     fn env_exports_ipv6() {
         let got = env_exports("::1", 8081);
         assert!(got.contains("http://[::1]:8081"), "got: {}", got);
+    }
+
+    #[test]
+    fn env_exports_quotes_unsafe_host() {
+        let got = env_exports("127.0.0.1; touch /tmp/x", 8081);
+        assert!(
+            got.contains("ANTHROPIC_BASE_URL='http://127.0.0.1; touch /tmp/x:8081'"),
+            "got: {}",
+            got
+        );
+    }
+
+    #[test]
+    fn env_host_validation() {
+        assert!(is_valid_host("127.0.0.1"));
+        assert!(is_valid_host("::1"));
+        assert!(is_valid_host("[::1]"));
+        assert!(is_valid_host("localhost"));
+        assert!(is_valid_host("proxy.example.com"));
+        assert!(!is_valid_host("127.0.0.1; rm -rf /"));
+        assert!(!is_valid_host("$(id)"));
+        assert!(!is_valid_host("bad host"));
+        assert!(!is_valid_host(""));
     }
 }
