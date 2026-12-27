@@ -71,16 +71,32 @@ fn result(
 }
 
 fn run_cmd(bin: &Path, home: &Path, args: &[&str], cwd: Option<&Path>) -> Output {
-    let mut cmd = Command::new(bin);
-    cmd.args(args)
-        .env("HOME", home)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    if let Some(dir) = cwd {
-        cmd.current_dir(dir);
+    // Copying a binary while other tests fork/spawn can briefly trigger
+    // ExecutableFileBusy on Linux (a forked child inherits the write fd).
+    const BUSY_RETRY_LIMIT: u32 = 20;
+    let mut attempt = 0;
+    loop {
+        let mut cmd = Command::new(bin);
+        cmd.args(args)
+            .env("HOME", home)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        if let Some(dir) = cwd {
+            cmd.current_dir(dir);
+        }
+        match cmd.output() {
+            Ok(out) => return out,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::ExecutableFileBusy
+                    && attempt < BUSY_RETRY_LIMIT =>
+            {
+                attempt += 1;
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+            Err(e) => panic!("failed to run {:?}: {}", bin, e),
+        }
     }
-    cmd.output().unwrap()
 }
 
 fn run_gain(home: &Path, args: &[&str]) -> Output {
