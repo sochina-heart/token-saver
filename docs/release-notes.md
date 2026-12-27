@@ -1,6 +1,13 @@
 # token-saver 版本说明
 
-当前版本为 `2026.12.26.22.08.52`，对应仓库根目录 `VERSION`。
+当前版本为 `2026.12.27.11.36.27`，对应仓库根目录 `VERSION`。
+
+## 2026.12.27.11.36.27
+
+- `tks gain --failures` 新增错误回退统计：单独汇总压缩器错误回退（`<compactor>/error`）与原文归档失败回退（`recall_failed`），文本和 JSON 输出均包含总数及按压缩器分组。
+- 压缩器匹配或压缩阶段发生 panic 时使用 `catch_unwind` 回退原文，统计中记为 `<compactor>/error`；压缩流程其他位置 panic 时整体回退并记为 `compact/error`。
+- 修复 clippy 警告。
+- 测试改进：`ExecutableFileBusy` 偶发竞态自动重试；测试临时目录自动清理。
 
 ## 2026.12.26.22.08.52
 
