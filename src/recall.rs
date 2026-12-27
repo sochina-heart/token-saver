@@ -14,6 +14,36 @@ const MAX_AGE_SECS: u64 = 14 * 24 * 60 * 60;
 #[cfg(test)]
 thread_local! {
     static TEST_DIR_OVERRIDE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+    static AUTO_TEST_DIR: std::cell::RefCell<Option<AutoTestDir>> = const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+struct AutoTestDir(PathBuf);
+
+#[cfg(test)]
+impl Drop for AutoTestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(test)]
+fn auto_test_dir() -> PathBuf {
+    static COUNTER: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    AUTO_TEST_DIR.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        if slot.is_none() {
+            let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let dir = std::env::temp_dir().join(format!(
+                "token-saver-recall-test-{}-{}",
+                std::process::id(),
+                n
+            ));
+            let _ = fs::remove_dir_all(&dir);
+            *slot = Some(AutoTestDir(dir));
+        }
+        slot.as_ref().unwrap().0.clone()
+    })
 }
 
 #[cfg(test)]
@@ -34,7 +64,7 @@ pub fn default_dir() -> PathBuf {
     }
     #[cfg(test)]
     {
-        std::env::temp_dir().join(format!("token-saver-recall-test-{}", std::process::id()))
+        auto_test_dir()
     }
     #[cfg(not(test))]
     match std::env::var_os("HOME") {
@@ -309,7 +339,31 @@ mod tests {
     use super::*;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    fn temp_dir() -> PathBuf {
+    struct TempDir {
+        path: PathBuf,
+    }
+
+    impl std::ops::Deref for TempDir {
+        type Target = Path;
+
+        fn deref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl AsRef<Path> for TempDir {
+        fn as_ref(&self) -> &Path {
+            &self.path
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = fs::remove_dir_all(&self.path);
+        }
+    }
+
+    fn temp_dir() -> TempDir {
         static COUNTER: AtomicUsize = AtomicUsize::new(0);
         let n = COUNTER.fetch_add(1, Ordering::SeqCst);
         let dir = std::env::temp_dir().join(format!(
@@ -318,7 +372,7 @@ mod tests {
             n
         ));
         let _ = fs::remove_dir_all(&dir);
-        dir
+        TempDir { path: dir }
     }
 
     #[test]

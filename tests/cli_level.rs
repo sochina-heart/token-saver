@@ -17,7 +17,38 @@ impl Drop for ChildGuard {
     }
 }
 
-fn temp_dir(name: &str) -> PathBuf {
+struct TempDir {
+    path: PathBuf,
+    cleanup: PathBuf,
+}
+
+impl TempDir {
+    fn new(path: PathBuf, cleanup: PathBuf) -> Self {
+        Self { path, cleanup }
+    }
+}
+
+impl std::ops::Deref for TempDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl AsRef<Path> for TempDir {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.cleanup);
+    }
+}
+
+fn temp_dir_path(name: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
         "token-saver-{}-{}-{}",
         name,
@@ -31,10 +62,16 @@ fn temp_dir(name: &str) -> PathBuf {
     dir
 }
 
-fn temp_home(name: &str) -> PathBuf {
-    let home = temp_dir(name).join("home");
+fn temp_dir(name: &str) -> TempDir {
+    let dir = temp_dir_path(name);
+    TempDir::new(dir.clone(), dir)
+}
+
+fn temp_home(name: &str) -> TempDir {
+    let root = temp_dir_path(name);
+    let home = root.join("home");
     std::fs::create_dir_all(&home).unwrap();
-    home
+    TempDir::new(home, root)
 }
 
 fn write_config(dir: &Path, level: i64, upstream: &str) -> String {
@@ -423,7 +460,7 @@ fn invalid_level_fails_startup() {
     let home = temp_home("invalid-level");
     let out = proxy_cmd()
         .args(["--level", "5", "--port", "0"])
-        .env("HOME", &home)
+        .env("HOME", home.as_os_str())
         .output()
         .unwrap();
     assert!(!out.status.success());
@@ -438,7 +475,7 @@ fn invalid_level_fails_startup() {
     let config = write_config(&dir, -1, "http://127.0.0.1:9");
     let out = proxy_cmd()
         .args(["--config", &config, "--port", "0"])
-        .env("HOME", &home)
+        .env("HOME", home.as_os_str())
         .output()
         .unwrap();
     assert!(!out.status.success());

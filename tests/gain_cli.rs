@@ -10,7 +10,38 @@ fn bin_path() -> PathBuf {
     PathBuf::from(env!("CARGO_BIN_EXE_token-saver"))
 }
 
-fn temp_home(name: &str) -> PathBuf {
+struct TempDir {
+    path: PathBuf,
+    cleanup: PathBuf,
+}
+
+impl TempDir {
+    fn new(path: PathBuf, cleanup: PathBuf) -> Self {
+        Self { path, cleanup }
+    }
+}
+
+impl std::ops::Deref for TempDir {
+    type Target = Path;
+
+    fn deref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl AsRef<Path> for TempDir {
+    fn as_ref(&self) -> &Path {
+        &self.path
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.cleanup);
+    }
+}
+
+fn temp_home(name: &str) -> TempDir {
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -23,7 +54,7 @@ fn temp_home(name: &str) -> PathBuf {
     ));
     let home = root.join("home");
     std::fs::create_dir_all(&home).unwrap();
-    home
+    TempDir::new(home, root)
 }
 
 fn log_path(home: &Path) -> PathBuf {
@@ -976,7 +1007,7 @@ fn gain_graph_quota_watch_and_text() {
     assert_eq!(default_out, text_out);
 }
 
-fn copy_bin_named(name: &str) -> PathBuf {
+fn copy_bin_named(name: &str) -> TempDir {
     let src = bin_path();
     let unique = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1008,7 +1039,7 @@ fn copy_bin_named(name: &str) -> PathBuf {
         std::fs::set_permissions(&tmp, perm).unwrap();
     }
     std::fs::rename(&tmp, &dst).unwrap();
-    dst
+    TempDir::new(dst, dir)
 }
 
 #[test]
@@ -1312,7 +1343,7 @@ fn gain_reset_interactive_reports_reset_failure() {
     assert!(log.is_dir());
 }
 
-fn project_scope(name: &str) -> (PathBuf, PathBuf) {
+fn project_scope(name: &str) -> (TempDir, PathBuf) {
     let home = temp_home(name);
     let scope = home.parent().unwrap().join("project");
     std::fs::create_dir_all(&scope).unwrap();
