@@ -1576,7 +1576,7 @@ fn git_log_tests() {
         .unwrap();
     assert!(!out.contains("\x1b["));
     assert_eq!(
-        out.trim().split('\n').last().unwrap(),
+        out.trim().split('\n').next_back().unwrap(),
         "... +5 more commits"
     );
 
@@ -1592,7 +1592,7 @@ fn git_log_tests() {
     }
     let out = c.compact(&sb, &bash_ctx("git log --oneline")).unwrap();
     assert_eq!(
-        out.trim().split('\n').last().unwrap(),
+        out.trim().split('\n').next_back().unwrap(),
         "... +1 more commits"
     );
 
@@ -1737,7 +1737,7 @@ fn git_branch_reflog_stash_show_tests() {
     }
     let out = rl.compact(&sb, &bash_ctx("git reflog -n 5")).unwrap();
     assert_eq!(
-        out.trim().split('\n').last().unwrap(),
+        out.trim().split('\n').next_back().unwrap(),
         "... +10 more reflog entries"
     );
 
@@ -1753,7 +1753,7 @@ fn git_branch_reflog_stash_show_tests() {
         .unwrap();
     assert!(!out.contains("\x1b["));
     assert_eq!(
-        out.trim().split('\n').last().unwrap(),
+        out.trim().split('\n').next_back().unwrap(),
         "... +5 more reflog entries"
     );
 
@@ -1806,7 +1806,7 @@ fn git_branch_reflog_stash_show_tests() {
     let out = st.compact(&sb, &Context::default()).unwrap();
     assert!(!out.contains("\x1b["));
     assert_eq!(
-        out.trim().split('\n').last().unwrap(),
+        out.trim().split('\n').next_back().unwrap(),
         "... +5 more stashes"
     );
 
@@ -2236,7 +2236,7 @@ fn large_inputs_are_bounded() {
         .unwrap();
     assert_eq!(out.trim().split('\n').count(), 21);
     assert_eq!(
-        out.trim().split('\n').last().unwrap(),
+        out.trim().split('\n').next_back().unwrap(),
         "... +9980 more commits"
     );
 

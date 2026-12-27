@@ -150,36 +150,6 @@ pub fn reset_log() -> Result<(), String> {
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn entry_cwd_and_old_log_compatibility() {
-        let mut entry = Entry {
-            timestamp: 1,
-            path: "/v1/responses".to_string(),
-            cwd: "/repo".to_string(),
-            ..Entry::default()
-        };
-        let value = serde_json::to_value(&entry).unwrap();
-        assert_eq!(value["cwd"], "/repo");
-        entry.cwd.clear();
-        let value = serde_json::to_value(&entry).unwrap();
-        assert!(value.get("cwd").is_none());
-
-        let old = r#"{"ts":123,"path":"/v1/responses","tool_results":[{"tool_use_id":"a","tool_name":"Bash","input_summary":"git status","original_chars":400,"compacted_chars":100,"saving_pct":75,"compactor":"git_status"}],"total_original_chars":400,"total_compacted_chars":100,"total_saving_pct":75,"level":2}"#;
-        let parsed: Entry = serde_json::from_str(old).unwrap();
-        assert_eq!(parsed.cwd, "");
-        assert_eq!(parsed.turn_index, 0);
-        assert_eq!(parsed.tool_results.len(), 1);
-        assert_eq!(parsed.tool_results[0].file_path, "");
-        assert!(parsed.tool_results[0].read_range.is_none());
-        assert_eq!(parsed.tool_results[0].recall_id, "");
-        assert_eq!(parsed.tool_results[0].recall_error, "");
-    }
-}
-
 impl Logger {
     #[cfg(test)]
     pub fn in_memory() -> Self {
@@ -235,5 +205,35 @@ impl Logger {
                 let _ = file.write_all(b"\n");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entry_cwd_and_old_log_compatibility() {
+        let mut entry = Entry {
+            timestamp: 1,
+            path: "/v1/responses".to_string(),
+            cwd: "/repo".to_string(),
+            ..Entry::default()
+        };
+        let value = serde_json::to_value(&entry).unwrap();
+        assert_eq!(value["cwd"], "/repo");
+        entry.cwd.clear();
+        let value = serde_json::to_value(&entry).unwrap();
+        assert!(value.get("cwd").is_none());
+
+        let old = r#"{"ts":123,"path":"/v1/responses","tool_results":[{"tool_use_id":"a","tool_name":"Bash","input_summary":"git status","original_chars":400,"compacted_chars":100,"saving_pct":75,"compactor":"git_status"}],"total_original_chars":400,"total_compacted_chars":100,"total_saving_pct":75,"level":2}"#;
+        let parsed: Entry = serde_json::from_str(old).unwrap();
+        assert_eq!(parsed.cwd, "");
+        assert_eq!(parsed.turn_index, 0);
+        assert_eq!(parsed.tool_results.len(), 1);
+        assert_eq!(parsed.tool_results[0].file_path, "");
+        assert!(parsed.tool_results[0].read_range.is_none());
+        assert_eq!(parsed.tool_results[0].recall_id, "");
+        assert_eq!(parsed.tool_results[0].recall_error, "");
     }
 }

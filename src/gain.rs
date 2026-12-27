@@ -664,11 +664,7 @@ fn render_text(samples: &[Sample], args: &GainArgs) -> Result<(), String> {
         "Avg per command",
         format!(
             "{} tokens saved",
-            format_tokens(if t.commands == 0 {
-                0
-            } else {
-                t.saved_tokens / t.commands
-            })
+            format_tokens(t.saved_tokens.checked_div(t.commands).unwrap_or(0))
         ),
     );
     if t.prompt_tokens > 0 {

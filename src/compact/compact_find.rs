@@ -19,7 +19,7 @@ impl Compactor for FindCompactor {
         if tool_name != "Bash" {
             return false;
         }
-        match_command(&extract_command_str(tool_input), "find", "")
+        match_command(extract_command_str(tool_input), "find", "")
     }
 
     fn compact(&self, raw: &str, ctx: &Context) -> std::result::Result<String, String> {
@@ -92,7 +92,7 @@ impl Compactor for FindCompactor {
 
         if ext_count.len() > 1 {
             let mut exts: Vec<(String, usize)> = ext_count.into_iter().collect();
-            exts.sort_by(|a, b| b.1.cmp(&a.1));
+            exts.sort_by_key(|a| std::cmp::Reverse(a.1));
             if exts.len() > max_extensions {
                 exts.truncate(max_extensions);
             }

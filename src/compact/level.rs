@@ -265,15 +265,10 @@ fn split_compound_segments(cmd: &str) -> Vec<String> {
                 segments.push(cur.trim().to_string());
             }
             cur.clear();
-        } else if !in_single && !in_double && r == '&' && i + 1 < chars.len() && chars[i + 1] == '&'
-        {
-            if !cur.trim().is_empty() {
-                segments.push(cur.trim().to_string());
-            }
-            cur.clear();
-            i += 2;
-            continue;
-        } else if !in_single && !in_double && r == '|' && i + 1 < chars.len() && chars[i + 1] == '|'
+        } else if !in_single
+            && !in_double
+            && ((r == '&' && i + 1 < chars.len() && chars[i + 1] == '&')
+                || (r == '|' && i + 1 < chars.len() && chars[i + 1] == '|'))
         {
             if !cur.trim().is_empty() {
                 segments.push(cur.trim().to_string());

@@ -121,12 +121,12 @@ fn flag_width(flag: &str, value_flags: &[&str]) -> usize {
     if flag.contains('=') {
         return 1;
     }
-    if value_flags.iter().any(|known| *known == flag) {
+    if value_flags.contains(&flag) {
         return 2;
     }
     if !flag.starts_with("--") && flag.len() > 2 {
         let short = &flag[..2];
-        if value_flags.iter().any(|known| *known == short) {
+        if value_flags.contains(&short) {
             return 1;
         }
     }

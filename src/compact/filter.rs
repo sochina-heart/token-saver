@@ -80,9 +80,11 @@ pub fn group_diagnostics(raw: &str, ctx: &Context, per_file: usize, max_files: u
                 order.push(file.clone());
             }
             groups.entry(file).or_default().push(line.to_string());
-        } else if is_error_line(line) || is_warning_line(line) || looks_like_coord(line) {
-            other.push(line.to_string());
-        } else if is_summary_line(line) {
+        } else if is_error_line(line)
+            || is_warning_line(line)
+            || looks_like_coord(line)
+            || is_summary_line(line)
+        {
             other.push(line.to_string());
         }
     }

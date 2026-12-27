@@ -89,10 +89,12 @@ fn collect_object(
                 patches,
                 out,
                 applied,
-                typ.as_deref(),
-                id.as_deref(),
-                output_span,
-                content_span,
+                ObjectPatchInfo {
+                    typ: typ.as_deref(),
+                    id: id.as_deref(),
+                    output_span,
+                    content_span,
+                },
             )?;
             return Some(i + 1);
         }
@@ -128,10 +130,12 @@ fn collect_object(
                 patches,
                 out,
                 applied,
-                typ.as_deref(),
-                id.as_deref(),
-                output_span,
-                content_span,
+                ObjectPatchInfo {
+                    typ: typ.as_deref(),
+                    id: id.as_deref(),
+                    output_span,
+                    content_span,
+                },
             )?;
             return Some(i + 1);
         }
@@ -172,17 +176,21 @@ fn collect_array(
     }
 }
 
+struct ObjectPatchInfo<'a> {
+    typ: Option<&'a str>,
+    id: Option<&'a str>,
+    output_span: Option<(usize, usize)>,
+    content_span: Option<(usize, usize)>,
+}
+
 fn maybe_patch_object(
     text: &str,
     patches: &[OutputPatch],
     out: &mut Vec<(usize, usize, Vec<u8>)>,
     applied: &mut [bool],
-    typ: Option<&str>,
-    id: Option<&str>,
-    output_span: Option<(usize, usize)>,
-    content_span: Option<(usize, usize)>,
+    info: ObjectPatchInfo<'_>,
 ) -> Option<()> {
-    let Some(id) = id else {
+    let Some(id) = info.id else {
         return Some(());
     };
     for (idx, patch) in patches.iter().enumerate() {
@@ -192,17 +200,17 @@ fn maybe_patch_object(
         match patch.kind {
             OutputKind::Responses
                 if matches!(
-                    typ,
+                    info.typ,
                     Some("function_call_output" | "custom_tool_call_output")
                 ) =>
             {
-                if let Some((start, end)) = output_span {
+                if let Some((start, end)) = info.output_span {
                     push_output_replacements(text, start, end, patch, true, out)?;
                     applied[idx] = true;
                 }
             }
-            OutputKind::Anthropic if typ == Some("tool_result") => {
-                if let Some((start, end)) = content_span {
+            OutputKind::Anthropic if info.typ == Some("tool_result") => {
+                if let Some((start, end)) = info.content_span {
                     push_output_replacements(text, start, end, patch, false, out)?;
                     applied[idx] = true;
                 }

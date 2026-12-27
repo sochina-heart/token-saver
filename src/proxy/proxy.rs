@@ -371,7 +371,7 @@ impl Proxy {
 
     fn process_messages_request(
         &self,
-        messages: &mut Vec<Value>,
+        messages: &mut [Value],
         tool_use_map: &HashMap<String, ToolUse>,
         entry: &mut Entry,
         patches: &mut Vec<OutputPatch>,
@@ -465,7 +465,7 @@ impl Proxy {
 
     fn process_responses_request(
         &self,
-        input: &mut Vec<Value>,
+        input: &mut [Value],
         tool_use_map: &HashMap<String, ToolUse>,
         entry: &mut Entry,
         patches: &mut Vec<OutputPatch>,
@@ -488,11 +488,11 @@ impl Proxy {
         let last_call_idx = last_responses_tool_call_index(input);
         let mut modified = false;
 
-        for item_idx in 0..input.len() {
+        for (item_idx, item) in input.iter_mut().enumerate() {
             if item_idx as isize <= last_call_idx {
                 continue;
             }
-            let block = match input[item_idx].as_object_mut() {
+            let block = match item.as_object_mut() {
                 Some(b) => b,
                 None => continue,
             };

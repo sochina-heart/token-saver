@@ -13,7 +13,7 @@ impl Compactor for TreeCompactor {
         if tool_name != "Bash" {
             return false;
         }
-        match_command(&extract_command_str(tool_input), "tree", "")
+        match_command(extract_command_str(tool_input), "tree", "")
     }
 
     fn compact(&self, raw: &str, ctx: &Context) -> std::result::Result<String, String> {

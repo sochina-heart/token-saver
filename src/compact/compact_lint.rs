@@ -132,7 +132,7 @@ fn flag_value_in(argv: &[String], flag: &str, values: &[&str]) -> bool {
                 return true;
             }
         } else if let Some(value) = arg.strip_prefix(&prefix) {
-            if values.iter().any(|want| value == *want) {
+            if values.contains(&value) {
                 return true;
             }
         }

@@ -42,10 +42,10 @@ impl Compactor for LsCompactor {
             return false;
         }
         let cmd = extract_command_str(tool_input);
-        if !match_command(&cmd, "ls", "") {
+        if !match_command(cmd, "ls", "") {
             return false;
         }
-        if ls_cmd_has_flag(&cmd, 'd') || ls_has_long_flag(&cmd, "--directory") {
+        if ls_cmd_has_flag(cmd, 'd') || ls_has_long_flag(cmd, "--directory") {
             return false;
         }
         true
@@ -53,9 +53,9 @@ impl Compactor for LsCompactor {
 
     fn compact(&self, raw: &str, ctx: &Context) -> std::result::Result<String, String> {
         let cmd = extract_command_str(&ctx.tool_input);
-        if ls_cmd_has_flag(&cmd, 'R') {
+        if ls_cmd_has_flag(cmd, 'R') {
             Ok(compact_ls_recursive(raw))
-        } else if ls_cmd_has_flag(&cmd, 'l') {
+        } else if ls_cmd_has_flag(cmd, 'l') {
             Ok(compact_ls_long(raw, ctx.limit(20)))
         } else {
             Ok(compact_ls_short(raw, ctx.limit(80)))
@@ -298,7 +298,7 @@ fn compact_ls_recursive(raw: &str) -> String {
     b
 }
 
-fn infer_root_section(sections: &mut Vec<LsSection>) {
+fn infer_root_section(sections: &mut [LsSection]) {
     if sections.len() < 2 {
         return;
     }

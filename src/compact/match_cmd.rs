@@ -341,13 +341,13 @@ fn peel_prefixed_command(
                 i += 1;
                 continue;
             }
-            if value_flags.iter().any(|flag| *flag == p) {
+            if value_flags.contains(&p) {
                 i += 2;
                 continue;
             }
             if !p.starts_with("--") && p.len() > 2 {
                 let short = &p[..2];
-                if value_flags.iter().any(|flag| *flag == short) {
+                if value_flags.contains(&short) {
                     i += 1;
                     continue;
                 }
@@ -503,12 +503,12 @@ fn skip_one_flag(parts: &[String], i: usize, value_flags: &[&str]) -> usize {
     if p.contains('=') {
         return i + 1;
     }
-    if value_flags.iter().any(|flag| *flag == p) {
+    if value_flags.contains(&p) {
         return (i + 2).min(parts.len());
     }
     if !p.starts_with("--") && p.len() > 2 {
         let short = &p[..2];
-        if value_flags.iter().any(|flag| *flag == short) {
+        if value_flags.contains(&short) {
             return i + 1;
         }
     }
@@ -784,7 +784,7 @@ pub fn is_numeric(s: &str) -> bool {
     is_digits(s)
 }
 
-pub fn extract_command_str<'a>(tool_input: &'a ToolInput) -> &'a str {
+pub fn extract_command_str(tool_input: &ToolInput) -> &str {
     tool_input
         .get("command")
         .and_then(|v| v.as_str())
@@ -821,7 +821,7 @@ pub fn first_command<'a>(argv: &'a [String], value_flags: &[&str]) -> Option<&'a
             }
             if !p.starts_with("--") && p.len() > 2 {
                 let short = &p[..2];
-                if value_flags.iter().any(|flag| *flag == short) {
+                if value_flags.contains(&short) {
                     i += 1;
                     continue;
                 }
@@ -835,5 +835,5 @@ pub fn first_command<'a>(argv: &'a [String], value_flags: &[&str]) -> Option<&'a
 }
 
 fn flag_takes_value(flag: &str, value_flags: &[&str]) -> bool {
-    value_flags.iter().any(|known| *known == flag)
+    value_flags.contains(&flag)
 }

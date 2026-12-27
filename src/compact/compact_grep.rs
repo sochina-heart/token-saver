@@ -39,7 +39,7 @@ impl Compactor for GrepCompactor {
             return false;
         }
         let cmd = extract_command_str(tool_input);
-        match_command(&cmd, "grep", "") || match_command(&cmd, "rg", "")
+        match_command(cmd, "grep", "") || match_command(cmd, "rg", "")
     }
 
     fn compact(&self, raw: &str, ctx: &Context) -> std::result::Result<String, String> {
@@ -47,10 +47,10 @@ impl Compactor for GrepCompactor {
         let raw = raw.replace("\n--\n", "\n");
 
         let cmd = extract_command_str(&ctx.tool_input);
-        let pattern = extract_grep_pattern(&cmd);
+        let pattern = extract_grep_pattern(cmd);
         let limits = GrepLimits::from_ctx(ctx);
 
-        if has_grep_flag(&cmd, &["l", "files-with-matches"]) {
+        if has_grep_flag(cmd, &["l", "files-with-matches"]) {
             return Ok(compact_grep_path_list(&raw));
         }
 
@@ -138,7 +138,7 @@ impl Compactor for GrepCompactor {
         ));
 
         let mut toc_entries = shown_files.clone();
-        toc_entries.sort_by(|a, b| real_match_count(b).cmp(&real_match_count(a)));
+        toc_entries.sort_by_key(|a| std::cmp::Reverse(real_match_count(a)));
         for f in &toc_entries {
             b.push_str(&format!(
                 "  {}: {}\n",
@@ -187,7 +187,7 @@ impl Compactor for GrepCompactor {
             b.push_str(&format!("\nhidden ({}):\n", hidden_files.len()));
             let limit = hidden_files.len().min(limits.hidden_footer_cap);
             let mut hidden_sorted = hidden_files.clone();
-            hidden_sorted.sort_by(|a, b| real_match_count(b).cmp(&real_match_count(a)));
+            hidden_sorted.sort_by_key(|a| std::cmp::Reverse(real_match_count(a)));
             for f in &hidden_sorted[..limit] {
                 b.push_str(&format!("  {}: {}\n", f, real_match_count(f)));
             }

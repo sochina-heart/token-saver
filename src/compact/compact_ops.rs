@@ -223,13 +223,13 @@ fn command_index(argv: &[String], value_flags: &[&str]) -> Option<usize> {
                 i += 1;
                 continue;
             }
-            if value_flags.iter().any(|flag| *flag == p) {
+            if value_flags.contains(&p) {
                 i += 2;
                 continue;
             }
             if !p.starts_with("--") && p.len() > 2 {
                 let short = &p[..2];
-                if value_flags.iter().any(|flag| *flag == short) {
+                if value_flags.contains(&short) {
                     i += 1;
                     continue;
                 }

@@ -2226,21 +2226,21 @@ fn rewrite_tool_outputs_returns_none_for_unapplicable_inputs() {
         kind: OutputKind::Responses,
         new_text: "new".to_string(),
     };
-    assert!(rewrite_tool_outputs(original, &[missing.clone()]).is_none());
+    assert!(rewrite_tool_outputs(original, std::slice::from_ref(&missing)).is_none());
     assert!(rewrite_tool_outputs(original, &[valid.clone(), missing]).is_none());
 
     let object_output =
         br#"{"input":[{"type":"function_call_output","call_id":"call_1","output":{"a":1}}]}"#;
-    assert!(rewrite_tool_outputs(object_output, &[valid.clone()]).is_none());
+    assert!(rewrite_tool_outputs(object_output, std::slice::from_ref(&valid)).is_none());
 
     let non_string_text =
         br#"{"input":[{"type":"function_call_output","call_id":"call_1","output":[{"type":"input_text","text":5}]}]}"#;
-    assert!(rewrite_tool_outputs(non_string_text, &[valid.clone()]).is_none());
+    assert!(rewrite_tool_outputs(non_string_text, std::slice::from_ref(&valid)).is_none());
 
     let mut invalid_utf8 = original.to_vec();
     let pos = invalid_utf8.windows(3).position(|w| w == b"old").unwrap();
     invalid_utf8[pos] = 0xff;
-    assert!(rewrite_tool_outputs(&invalid_utf8, &[valid.clone()]).is_none());
+    assert!(rewrite_tool_outputs(&invalid_utf8, std::slice::from_ref(&valid)).is_none());
 
     let anthropic_bad = br#"{"messages":[{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu_1","content":7}]}]}"#;
     let anthropic_patch = OutputPatch {

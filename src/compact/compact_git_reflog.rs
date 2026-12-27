@@ -33,7 +33,7 @@ impl Compactor for GitReflogCompactor {
             .filter(|l| !l.trim().is_empty())
             .collect();
         let mut cap_n = ctx.limit(20);
-        let explicit = explicit_log_limit(&extract_command_str(&ctx.tool_input));
+        let explicit = explicit_log_limit(extract_command_str(&ctx.tool_input));
         if explicit > cap_n {
             cap_n = explicit;
         }

@@ -1,6 +1,6 @@
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStderr, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -37,7 +37,7 @@ fn temp_home(name: &str) -> PathBuf {
     home
 }
 
-fn write_config(dir: &PathBuf, level: i64, upstream: &str) -> String {
+fn write_config(dir: &Path, level: i64, upstream: &str) -> String {
     let path = dir.join("config.json");
     std::fs::write(
         &path,
@@ -219,7 +219,7 @@ fn start_proxy(args: &[&str], home: &PathBuf) -> (ChildGuard, u16) {
     )
 }
 
-fn entries(home: &PathBuf) -> Vec<serde_json::Value> {
+fn entries(home: &Path) -> Vec<serde_json::Value> {
     let log_path = home.join(".cache/token-saver/proxy.jsonl");
     let log = std::fs::read_to_string(&log_path).expect("JSONL log written");
     log.lines()

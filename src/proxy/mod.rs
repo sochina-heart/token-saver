@@ -6,6 +6,7 @@ mod dump;
 mod envelope;
 mod exec_js;
 mod json_rewrite;
+#[allow(clippy::module_inception)]
 mod proxy;
 mod session;
 
