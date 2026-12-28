@@ -1,6 +1,6 @@
 # Codex 命令覆盖需求
 
-本文只保留尚未完成的需求。P0 / P1 命令压缩器、前置匹配、压缩级别，以及 `echo ---` / `echo ===` 分隔的复合命令分段压缩已经实现。
+本文只保留尚未完成的需求。P0 / P1 命令压缩器、前置匹配、压缩级别，以及带安全 `echo` 分隔标记的复合命令分段压缩已经实现。
 
 ## 1. 范围约束
 
@@ -17,8 +17,7 @@
 ### 2.1 仍待观察的覆盖缺口
 
 - code mode 一次 `exec` 里跑多条命令：输出无法可靠按命令切开，继续整段透传
-- 带标签分隔符（如 `echo ===GBK2`、`echo '--- repo status'`）的复合命令切分与透传统计改进：见 [透传缺口优化](plans/2026-12-28-passthrough-gap-optimization.md)
-- 没有 `echo ---` / `echo ===` 分隔标记的复合命令：默认整段透传；级别 3/4 仍按未匹配 Bash 日志规则清理
+- 没有安全 `echo` 分隔标记的复合命令：默认整段透传；级别 3/4 仍按未匹配 Bash 日志规则清理
 
 ### 2.2 P2：有明确项目需求再做
 
@@ -35,7 +34,7 @@ RTK 还覆盖 `aws`、`gcloud`、`terraform`、`helm`、`ansible-playbook`、其
 | 机器可读短格式 | `git status --porcelain` / `-s` / `-sb` / `-z`、`pytest --collect-only -q` 若输出已短 | 再压收益低，且容易破坏可解析性。级别 3/4 也不截断这类状态列表 |
 | git 文件列表和变更统计 | `git diff --stat` / `--numstat` / `--name-only`、`git log --numstat` / `--name-status`、`git show --stat` | 模型要看完整文件名和计数。级别 3/4 也不截断这类列表 |
 | 诊断开关 | `mvn -X`、`cargo build -vv`、`pytest -vv`、`git status -v` / `--verbose` | 用户或模型在要完整诊断或附带 diff |
-| 没有 `echo ---` / `echo ===` 分隔标记的复合命令 | `cmd1; cmd2; cmd3` | 无法可靠切分输出，误匹配会丢内容。级别 3/4 仍可按未匹配 Bash 日志做清理或截断 |
+| 没有安全 `echo` 分隔标记的复合命令 | `cmd1; cmd2; cmd3` | 无法可靠切分输出，误匹配会丢内容。级别 3/4 仍可按未匹配 Bash 日志做清理或截断 |
 | 抽不出命令的 MCP 远程调用 | 参数里没有远端 shell 命令 | 无法选择压缩器 |
 
 ## 3. 压缩行为的共同规则
