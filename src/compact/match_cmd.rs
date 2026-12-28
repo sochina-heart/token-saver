@@ -174,6 +174,17 @@ fn strip_env_prefix(mut parts: Vec<String>) -> Vec<String> {
     parts
 }
 
+pub fn strip_cd_prefixes(cmd: &str) -> String {
+    let mut cur = cmd.trim().to_string();
+    while let Some(rest) = strip_cd_prefix(&cur) {
+        if rest == cur {
+            break;
+        }
+        cur = rest;
+    }
+    cur
+}
+
 fn strip_cd_prefix(cmd: &str) -> Option<String> {
     let parts = shell_split(cmd);
     if parts.len() < 2 || program_name(&parts[0]) != "cd" {

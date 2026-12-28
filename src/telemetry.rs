@@ -84,6 +84,22 @@ pub struct Entry {
     pub cached_tokens: u64,
     #[serde(rename = "cache_hit_pct", default, skip_serializing_if = "is_zero_i64")]
     pub cache_hit_pct: i64,
+    #[serde(rename = "rewritten", default, skip_serializing_if = "is_false")]
+    pub rewritten: bool,
+    #[serde(
+        rename = "rewrite_saved_chars",
+        default,
+        skip_serializing_if = "is_zero_usize"
+    )]
+    pub rewrite_saved_chars: usize,
+    #[serde(rename = "history_frozen", default, skip_serializing_if = "is_false")]
+    pub history_frozen: bool,
+    #[serde(rename = "cache_bypassed", default, skip_serializing_if = "is_false")]
+    pub cache_bypassed: bool,
+    #[serde(rename = "below_threshold", default, skip_serializing_if = "is_false")]
+    pub below_threshold: bool,
+    #[serde(rename = "rewrite_failed", default, skip_serializing_if = "is_false")]
+    pub rewrite_failed: bool,
     #[serde(skip)]
     pub session_key: String,
 }
@@ -92,7 +108,15 @@ fn is_zero_i64(v: &i64) -> bool {
     *v == 0
 }
 
+fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 fn is_zero_u64(v: &u64) -> bool {
+    *v == 0
+}
+
+fn is_zero_usize(v: &usize) -> bool {
     *v == 0
 }
 

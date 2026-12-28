@@ -1,6 +1,9 @@
 use super::compact_git_listing::git_listing_keeps_raw_output;
 use super::compact_git_status::git_status_keeps_raw_output;
-use super::level::{normalize_output, protects_file_body, truncate_unmatched, CompressionLevel};
+use super::level::{
+    keeps_machine_readable_output, logical_line_count, normalize_output, protects_file_body,
+    truncate_unmatched, truncate_unmatched_chars, CompressionLevel,
+};
 use super::*;
 
 /// Registry holds ordered list of compactors. First match wins.
@@ -213,6 +216,7 @@ impl Registry {
             || protects_file_body(tool_name, tool_input)
             || git_status_keeps_raw_output(tool_name, tool_input)
             || git_listing_keeps_raw_output(tool_name, tool_input)
+            || keeps_machine_readable_output(tool_input, raw)
         {
             return passthrough(raw);
         }
@@ -231,6 +235,12 @@ impl Registry {
             if truncated.len() <= raw.len() && truncated != out {
                 out = truncated;
                 name = "truncate";
+            } else if logical_line_count(&out) <= self.level.unmatched_min_lines() {
+                let truncated = truncate_unmatched_chars(&out, self.level);
+                if truncated.len() <= raw.len() && truncated != out {
+                    out = truncated;
+                    name = "truncate";
+                }
             }
         }
         if out.len() > raw.len() {

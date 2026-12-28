@@ -655,9 +655,24 @@ fn compact_fail_log(raw: &str, ctx: &Context, summary_needles: &[&str]) -> Strin
 }
 
 fn argv_wants_json(argv: &[String], jq: bool) -> bool {
-    argv.iter().any(|a| {
-        a == "--json" || a.starts_with("--json=") || (jq && (a == "--jq" || a.starts_with("--jq=")))
-    })
+    let mut i = 0;
+    while i < argv.len() {
+        let arg = argv[i].as_str();
+        if arg == "--json"
+            || arg.starts_with("--json=")
+            || arg == "--output=json"
+            || (jq && (arg == "--jq" || arg.starts_with("--jq=")))
+        {
+            return true;
+        }
+        if (arg == "--output" || arg == "-o")
+            && argv.get(i + 1).map(|v| v == "json").unwrap_or(false)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn curl_wants_headers(argv: &[String]) -> bool {

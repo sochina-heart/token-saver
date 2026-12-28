@@ -67,6 +67,19 @@ impl CompressionLevel {
     pub fn unmatched_tail(self) -> usize {
         self.scale(20)
     }
+
+    /// Character floor for unmatched few-line output. Level 4 keeps 4000 bytes.
+    pub fn unmatched_min_chars(self) -> usize {
+        self.scale(8000)
+    }
+
+    pub fn unmatched_head_chars(self) -> usize {
+        self.scale(2000)
+    }
+
+    pub fn unmatched_tail_chars(self) -> usize {
+        self.scale(1000)
+    }
 }
 
 impl Default for CompressionLevel {
@@ -141,6 +154,108 @@ pub fn truncate_unmatched(raw: &str, level: CompressionLevel) -> String {
         out.push('\n');
     }
     keep_if_shorter(out, raw)
+}
+
+/// Keep a head window, a tail window, and a visible omitted-character count.
+/// Used when unmatched output is too long in bytes but too short in lines.
+pub fn truncate_unmatched_chars(raw: &str, level: CompressionLevel) -> String {
+    let min_chars = level.unmatched_min_chars();
+    let head = level.unmatched_head_chars();
+    let tail = level.unmatched_tail_chars();
+    if raw.len() <= min_chars || head + tail >= raw.len() {
+        return raw.to_string();
+    }
+    let head_end = floor_char_boundary(raw, head);
+    let tail_start = ceil_char_boundary(raw, raw.len().saturating_sub(tail));
+    if tail_start <= head_end {
+        return raw.to_string();
+    }
+    let omitted = tail_start - head_end;
+    let mut out = String::new();
+    out.push_str(&raw[..head_end]);
+    if !out.ends_with('\n') {
+        out.push('\n');
+    }
+    out.push_str(&format!("... omitted {} chars ...\n", omitted));
+    out.push_str(&raw[tail_start..]);
+    if raw.ends_with('\n') && !out.ends_with('\n') {
+        out.push('\n');
+    }
+    keep_if_shorter(out, raw)
+}
+
+pub fn logical_line_count(raw: &str) -> usize {
+    let lines: Vec<&str> = raw.split('\n').collect();
+    if raw.ends_with('\n') && lines.last() == Some(&"") {
+        lines.len() - 1
+    } else {
+        lines.len()
+    }
+}
+
+/// JSON / YAML CLI output must stay parseable, so unmatched cleanup skips it.
+pub fn keeps_machine_readable_output(tool_input: &ToolInput, raw: &str) -> bool {
+    command_wants_machine_readable(extract_command_str(tool_input)) || looks_like_json_output(raw)
+}
+
+fn command_wants_machine_readable(cmd: &str) -> bool {
+    let parts = shell_split(cmd);
+    let mut i = 0;
+    while i < parts.len() {
+        let part = parts[i].as_str();
+        if part == "--json"
+            || part.starts_with("--json=")
+            || part == "--output=json"
+            || part == "--output=yaml"
+            || part == "-o=json"
+        {
+            return true;
+        }
+        if (part == "--output" || part == "-o")
+            && parts
+                .get(i + 1)
+                .map(|v| v == "json" || v == "yaml")
+                .unwrap_or(false)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+fn looks_like_json_output(raw: &str) -> bool {
+    let trimmed = raw.trim_start();
+    if trimmed.starts_with('{') {
+        return true;
+    }
+    let Some(rest) = trimmed.strip_prefix('[') else {
+        return false;
+    };
+    matches!(
+        rest.trim_start().chars().next(),
+        Some('{' | '[' | '"' | ']' | '-' | 't' | 'f' | 'n') | Some('0'..='9')
+    )
+}
+
+fn floor_char_boundary(s: &str, mut idx: usize) -> usize {
+    if idx >= s.len() {
+        return s.len();
+    }
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn ceil_char_boundary(s: &str, mut idx: usize) -> usize {
+    if idx >= s.len() {
+        return s.len();
+    }
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
 }
 
 /// Failures, warnings, file coordinates, and conclusion lines stay visible at level 4.

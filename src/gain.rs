@@ -6,7 +6,7 @@ use std::path::Path;
 use std::thread;
 use std::time::Duration;
 
-use crate::compact::match_cmd::{invocation_argv, program_name};
+use crate::compact::match_cmd::{invocation_argv, program_name, strip_cd_prefixes};
 use crate::telemetry::{self, Entry, ToolResult};
 
 macro_rules! outln {
@@ -45,6 +45,7 @@ struct GainArgs {
     by_method: bool,
     by_rule: bool,
     by_layer: bool,
+    all_commands: bool,
 }
 
 impl Default for GainArgs {
@@ -68,6 +69,7 @@ impl Default for GainArgs {
             by_method: false,
             by_rule: false,
             by_layer: false,
+            all_commands: false,
         }
     }
 }
@@ -211,6 +213,7 @@ fn parse_args(args: &[String]) -> Result<Parsed, String> {
             "by-method" => out.by_method = true,
             "by-rule" => out.by_rule = true,
             "by-layer" => out.by_layer = true,
+            "all-commands" => out.all_commands = true,
             "recalls" | "by-pipeline" | "pipeline" | "shadow" => {
                 unsupported = Some(format!("--{}", name));
                 if name == "pipeline" {
@@ -267,6 +270,7 @@ fn print_usage() {
     eprintln!("      --by-method        Savings by compactor");
     eprintln!("      --by-rule          Savings by matched compactor rule");
     eprintln!("      --by-layer         Savings by tool name");
+    eprintln!("      --all-commands     With --failures, list every grouped command");
     eprintln!("      --reset            Clear recorded savings");
     eprintln!("      --yes              Skip confirmation prompt when resetting");
     eprintln!("      --watch            Refresh the summary until interrupted");
@@ -337,21 +341,37 @@ fn run_watch(args: &GainArgs) -> i32 {
 }
 
 fn render(args: &GainArgs) -> Result<(), String> {
-    let samples = load_samples(args)?;
+    let loaded = load_samples(args)?;
     if args.failures {
-        return render_failures(&samples, args);
+        return render_failures(&loaded.samples, args);
     }
     if args.by_method || args.by_rule || args.by_layer {
-        return render_attribution(&samples, args);
+        return render_attribution(&loaded.samples, args);
     }
     match args.format.as_str() {
-        "json" => render_json(&samples, args),
-        "csv" => render_csv(&samples, args),
-        _ => render_text(&samples, args),
+        "json" => render_json(
+            &loaded.samples,
+            args,
+            loaded.extra_prompt,
+            loaded.extra_cached,
+        ),
+        "csv" => render_csv(&loaded.samples, args),
+        _ => render_text(
+            &loaded.samples,
+            args,
+            loaded.extra_prompt,
+            loaded.extra_cached,
+        ),
     }
 }
 
-fn load_samples(args: &GainArgs) -> Result<Vec<Sample>, String> {
+struct LoadedGain {
+    samples: Vec<Sample>,
+    extra_prompt: usize,
+    extra_cached: usize,
+}
+
+fn load_samples(args: &GainArgs) -> Result<LoadedGain, String> {
     let entries = telemetry::load_entries()?;
     let scope = if args.project {
         Some(current_project()?)
@@ -359,15 +379,26 @@ fn load_samples(args: &GainArgs) -> Result<Vec<Sample>, String> {
         None
     };
     let mut samples = Vec::new();
+    let mut extra_prompt = 0usize;
+    let mut extra_cached = 0usize;
     for entry in entries {
         if let Some(scope) = scope.as_deref() {
             if !cwd_in_project(&entry.cwd, scope) {
                 continue;
             }
         }
+        if entry.tool_results.is_empty() {
+            extra_prompt += entry.prompt_tokens as usize;
+            extra_cached += entry.cached_tokens as usize;
+            continue;
+        }
         samples.extend(samples_from_entry(&entry));
     }
-    Ok(samples)
+    Ok(LoadedGain {
+        samples,
+        extra_prompt,
+        extra_cached,
+    })
 }
 
 fn samples_from_entry(entry: &Entry) -> Vec<Sample> {
@@ -414,6 +445,66 @@ fn command_key(tr: &ToolResult) -> String {
         return tr.tool_name.clone();
     }
     "unknown".to_string()
+}
+
+fn primary_command_key(tr: &ToolResult) -> String {
+    if tr.tool_name != "Bash" {
+        return command_key(tr);
+    }
+    let stripped = strip_cd_prefixes(&tr.input_summary);
+    if let Some(key) = bash_command_key(&stripped) {
+        return key;
+    }
+    let first_seg = first_shell_segment(&stripped);
+    if let Some(key) = bash_command_key(first_seg) {
+        return key;
+    }
+    let first = first_seg.lines().next().unwrap_or("").trim();
+    if !first.is_empty() {
+        return truncate(first, 40);
+    }
+    command_key(tr)
+}
+
+fn first_shell_segment(cmd: &str) -> &str {
+    let chars: Vec<(usize, char)> = cmd.char_indices().collect();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let mut i = 0;
+    while i < chars.len() {
+        let (idx, r) = chars[i];
+        if escaped {
+            escaped = false;
+            i += 1;
+            continue;
+        }
+        if r == '\\' && !in_single {
+            escaped = true;
+            i += 1;
+            continue;
+        }
+        if r == '\'' && !in_double {
+            in_single = !in_single;
+            i += 1;
+            continue;
+        }
+        if r == '"' && !in_single {
+            in_double = !in_double;
+            i += 1;
+            continue;
+        }
+        if !in_single && !in_double {
+            if r == ';' || r == '\n' {
+                return cmd[..idx].trim();
+            }
+            if (r == '&' || r == '|') && i + 1 < chars.len() && chars[i + 1].1 == r {
+                return cmd[..idx].trim();
+            }
+        }
+        i += 1;
+    }
+    cmd.trim()
 }
 
 fn bash_command_key(cmd: &str) -> Option<String> {
@@ -612,8 +703,13 @@ fn period_key(ts: i64, kind: PeriodKind) -> String {
     }
 }
 
-fn render_text(samples: &[Sample], args: &GainArgs) -> Result<(), String> {
-    if samples.is_empty() {
+fn render_text(
+    samples: &[Sample],
+    args: &GainArgs,
+    extra_prompt: usize,
+    extra_cached: usize,
+) -> Result<(), String> {
+    if samples.is_empty() && extra_prompt == 0 {
         if args.project {
             return print_empty_project();
         }
@@ -641,7 +737,9 @@ fn render_text(samples: &[Sample], args: &GainArgs) -> Result<(), String> {
         return Ok(());
     }
 
-    let t = totals(samples);
+    let mut t = totals(samples);
+    t.prompt_tokens += extra_prompt;
+    t.cached_tokens += extra_cached;
     let title = if args.project {
         "Token Saver Savings (Project Scope)"
     } else {
@@ -680,6 +778,7 @@ fn render_text(samples: &[Sample], args: &GainArgs) -> Result<(), String> {
     }
     outln!();
     outln!("Token counts are estimated as bytes / 4. The percentage is a tool-output size ratio.");
+    outln!("Prompt cache hit includes the first turn and later turns that add new tool output.");
     outln!();
 
     let by_command = group_by(samples, |s| s.command.clone());
@@ -890,6 +989,46 @@ fn is_error_fallback(compactor: &str) -> bool {
     compactor == RECALL_FAILED_COMPACTOR || compactor.ends_with("/error")
 }
 
+fn group_failures_by_primary(args: &GainArgs) -> Result<Vec<GroupRow>, String> {
+    let entries = telemetry::load_entries()?;
+    let scope = if args.project {
+        Some(current_project()?)
+    } else {
+        None
+    };
+    let mut samples = Vec::new();
+    for entry in entries {
+        if let Some(scope) = scope.as_deref() {
+            if !cwd_in_project(&entry.cwd, scope) {
+                continue;
+            }
+        }
+        for tr in &entry.tool_results {
+            let compactor = if tr.compactor.is_empty() {
+                "passthrough"
+            } else {
+                tr.compactor.as_str()
+            };
+            if compactor != "passthrough" {
+                continue;
+            }
+            samples.push(Sample {
+                ts: entry.timestamp,
+                command: primary_command_key(tr),
+                tool_name: tr.tool_name.clone(),
+                compactor: "passthrough".to_string(),
+                original_chars: tr.original_chars,
+                compacted_chars: tr.compacted_chars,
+                prompt_tokens: 0,
+                cached_tokens: 0,
+            });
+        }
+    }
+    let mut rows = group_by(&samples, |s| s.command.clone());
+    rows.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
+    Ok(rows)
+}
+
 fn render_failures(samples: &[Sample], args: &GainArgs) -> Result<(), String> {
     let failed: Vec<Sample> = samples
         .iter()
@@ -903,6 +1042,7 @@ fn render_failures(samples: &[Sample], args: &GainArgs) -> Result<(), String> {
         .collect();
     if args.format == "json" {
         let rows = group_by(&failed, |s| s.command.clone());
+        let primary_rows = group_failures_by_primary(args)?;
         let mut error_rows = group_by(&error_fallbacks, |s| s.compactor.clone());
         error_rows.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
         outln!(
@@ -910,6 +1050,7 @@ fn render_failures(samples: &[Sample], args: &GainArgs) -> Result<(), String> {
             serde_json::to_string_pretty(&serde_json::json!({
                 "total": failed.len(),
                 "by_command": rows,
+                "by_primary_command": primary_rows,
                 "error_fallback_total": error_fallbacks.len(),
                 "error_fallback_by_compactor": error_rows,
             }))
@@ -929,9 +1070,14 @@ fn render_failures(samples: &[Sample], args: &GainArgs) -> Result<(), String> {
         outln!();
         outln!("Top Commands (by frequency)");
         outln!("{}", "─".repeat(60));
-        let mut rows = group_by(&failed, |s| s.command.clone());
+        let mut rows = group_failures_by_primary(args)?;
         rows.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
-        for row in rows.iter().take(TOP_COMMANDS) {
+        let limit = if args.all_commands {
+            rows.len()
+        } else {
+            TOP_COMMANDS
+        };
+        for row in rows.iter().take(limit) {
             outln!("  {:>4}x  {}", row.count, row.name);
         }
         outln!();
@@ -1018,8 +1164,15 @@ fn render_attribution(samples: &[Sample], args: &GainArgs) -> Result<(), String>
     Ok(())
 }
 
-fn render_json(samples: &[Sample], args: &GainArgs) -> Result<(), String> {
-    let t = totals(samples);
+fn render_json(
+    samples: &[Sample],
+    args: &GainArgs,
+    extra_prompt: usize,
+    extra_cached: usize,
+) -> Result<(), String> {
+    let mut t = totals(samples);
+    t.prompt_tokens += extra_prompt;
+    t.cached_tokens += extra_cached;
     let mut out = serde_json::Map::new();
     out.insert(
         "summary".to_string(),

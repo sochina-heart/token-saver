@@ -210,7 +210,7 @@ impl Proxy {
             .unwrap_or(false);
         let logger = entry
             .as_ref()
-            .filter(|e| !e.tool_results.is_empty())
+            .filter(|e| !e.tool_results.is_empty() || e.cache_bypassed)
             .map(|_| self.cfg.logger.clone());
         let stream = resp.bytes_stream();
         let guard = self.cache_guard.clone();
@@ -340,6 +340,8 @@ impl Proxy {
             .unwrap_or_else(|p| p.into_inner())
             .is_bypassed(&entry.session_key, entry.timestamp);
         if bypassed {
+            entry.cache_bypassed = true;
+            entry.history_frozen = true;
             return (body.to_vec(), Some(entry));
         }
 
@@ -378,14 +380,26 @@ impl Proxy {
             entry.total_saving_pct =
                 100 - (entry.total_compacted as i64 * 100 / entry.total_original as i64);
         }
+        entry.history_frozen = true;
+        entry.below_threshold = entry
+            .tool_results
+            .iter()
+            .any(|tr| tr.compactor == BELOW_THRESHOLD_COMPACTOR);
 
         if !modified {
             return (body.to_vec(), Some(entry));
         }
 
         match rewrite_tool_outputs(body, &patches) {
-            Some(rewritten) => (rewritten, Some(entry)),
-            None => (body.to_vec(), Some(entry)),
+            Some(rewritten) => {
+                entry.rewritten = true;
+                entry.rewrite_saved_chars = body.len().saturating_sub(rewritten.len());
+                (rewritten, Some(entry))
+            }
+            None => {
+                entry.rewrite_failed = true;
+                (body.to_vec(), Some(entry))
+            }
         }
     }
 
@@ -620,7 +634,9 @@ fn has_digit_marker(line: &str, needle: &str, suffix: &str) -> bool {
 
 pub(super) fn has_omission_marker(text: &str) -> bool {
     text.lines().any(|line| {
-        has_digit_marker(line, "... omitted ", " lines") || has_digit_marker(line, "... +", " more")
+        has_digit_marker(line, "... omitted ", " lines")
+            || has_digit_marker(line, "... omitted ", " chars")
+            || has_digit_marker(line, "... +", " more")
     })
 }
 

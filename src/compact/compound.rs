@@ -1,6 +1,6 @@
 use super::match_cmd::{invocation_argv, invokes_rtk, program_name, shell_split};
 
-/// Parsed compound command split around `echo ---` / `echo ===` separators.
+/// Parsed compound command split around `echo` dash/equals marker separators.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompoundPlan {
     pub commands: Vec<String>,
@@ -257,10 +257,26 @@ fn echo_marker(segment: &str) -> Option<String> {
     if argv.len() != 2 || program_name(&argv[0]) != "echo" {
         return None;
     }
-    match argv[1].as_str() {
-        "---" | "===" => Some(argv[1].clone()),
-        _ => None,
+    let marker = argv[1].as_str();
+    if is_safe_echo_marker(marker) {
+        Some(marker.to_string())
+    } else {
+        None
     }
+}
+
+/// Accept a single `echo` literal that starts with at least three `-` or `=`
+/// characters and otherwise contains only a conservative label charset.
+fn is_safe_echo_marker(marker: &str) -> bool {
+    if marker.len() < 3 {
+        return false;
+    }
+    if !(marker.starts_with("---") || marker.starts_with("===")) {
+        return false;
+    }
+    marker.chars().all(|c| {
+        c == '-' || c == '=' || c == '_' || c == '.' || c == ' ' || c.is_ascii_alphanumeric()
+    })
 }
 
 #[cfg(test)]
