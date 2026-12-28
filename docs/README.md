@@ -25,6 +25,7 @@
 | [Prompt cache 改写阈值与会话熔断](plans/2026-12-26-prompt-cache-threshold-and-breaker.md) | 小收益不改写；缓存命中异常时会话级临时回退透传（无模型调用） |
 | [截断输出原文回取](plans/2026-12-26-recall-truncated-output.md) | 全量归档原文与 `recall_id`，回取/清理/过期、严格省略标记与归档失败回退原文（`recall_error`） |
 | [压缩器 panic 兜底](plans/2026-12-27-compactor-panic-fallback.md) | 压缩器匹配或压缩 panic 时回退原文并记 `<compactor>/error` |
+| [透传缺口优化](plans/2026-12-28-passthrough-gap-optimization.md) | 带标签分隔符复合命令切分、单行超长输出截断、缓存 miss 遥测与统计口径改进 |
 
 ## 安全与扫描
 
