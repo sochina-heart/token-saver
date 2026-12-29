@@ -2323,6 +2323,63 @@ fn compact_at(level: i64, cmd: &str, raw: &str) -> crate::compact::CompactResult
     )
 }
 
+fn find_ext_listing(counts: &[(&str, usize)]) -> String {
+    let mut b = String::new();
+    for (ext, n) in counts {
+        for i in 0..*n {
+            b.push_str(&format!("./src/file{:02}{}\n", i, ext));
+        }
+    }
+    b
+}
+
+#[test]
+fn find_tied_extensions_sort_by_name() {
+    let input = find_ext_listing(&[(".go", 12), (".rs", 12), (".ts", 12)]);
+    let out = compact_with(&FindCompactor, &input, "find . -type f");
+    assert!(out.contains("\next: .go(12) .rs(12) .ts(12)\n"), "{}", out);
+}
+
+#[test]
+fn find_level_four_keeps_two_tied_extensions() {
+    let input = find_ext_listing(&[(".go", 12), (".rs", 12), (".ts", 12)]);
+    let res = compact_at(4, "find . -type f", &input);
+    assert_eq!(res.compactor_name, "find");
+    assert!(
+        res.output.contains("\next: .go(12) .rs(12)\n"),
+        "{}",
+        res.output
+    );
+    assert!(!res.output.contains(".ts("), "{}", res.output);
+}
+
+#[test]
+fn find_extensions_sort_by_count_then_name() {
+    let input = find_ext_listing(&[(".ts", 20), (".go", 12)]);
+    let out = compact_with(&FindCompactor, &input, "find . -type f");
+    assert!(out.contains("\next: .ts(20) .go(12)\n"), "{}", out);
+}
+
+#[test]
+fn find_compaction_is_byte_stable() {
+    let input = find_ext_listing(&[(".go", 12), (".rs", 12), (".ts", 12)]);
+    let first = compact_with(&FindCompactor, &input, "find . -type f");
+    let second = compact_with(&FindCompactor, &input, "find . -type f");
+    assert_eq!(first, second);
+    assert!(
+        first.contains("\next: .go(12) .rs(12) .ts(12)\n"),
+        "{}",
+        first
+    );
+}
+
+#[test]
+fn find_single_extension_omits_ext_line() {
+    let input = find_ext_listing(&[(".go", 12)]);
+    let out = compact_with(&FindCompactor, &input, "find . -name '*.go'");
+    assert!(!out.contains("ext:"), "{}", out);
+}
+
 #[test]
 fn registry_command_coverage_matches() {
     let raw = "[INFO] Building app 1.0\n[INFO] BUILD SUCCESS\n[WARNING] deprecated\n";
@@ -3622,6 +3679,91 @@ fn compound_empty_output_segment_aligns_and_compacts_later_segment() {
     );
     assert!(res.changed);
     assert!(res.output.len() < raw.len());
+}
+
+#[test]
+fn compound_trailing_mixed_segment_keeps_unmatched_output() {
+    let git = compound_git_status();
+    let ls = compound_ls();
+    let pwd = "/repo\n";
+    let mixed = format!("{}{}", ls, pwd);
+    let raw = format!("{}---\n{}", git, mixed);
+    let res = compact_at(2, "git status; echo ---; ls -la; pwd", &raw);
+    assert_eq!(res.compactor_name, "compound");
+    assert!(res.changed);
+    assert!(res.output.contains("\n---\n"), "{}", res.output);
+    assert!(!res.output.contains("(use \"git add"), "{}", res.output);
+    assert_eq!(
+        res.output,
+        format!("{}---\n{}", compact_at(2, "git status", &git).output, mixed)
+    );
+    assert_ne!(compact_at(2, "ls -la", &ls).output, ls);
+}
+
+#[test]
+fn compound_leading_mixed_segment_keeps_git_status_hints() {
+    let git = compound_git_status();
+    let ls = compound_ls();
+    let pwd = "/repo\n";
+    let mixed = format!("{}{}", git, ls);
+    let raw = format!("{}---\n{}", mixed, pwd);
+    let res = compact_at(2, "git status; ls -la; echo ---; pwd", &raw);
+    assert_eq!(res.compactor_name, "compound");
+    assert!(res.output.contains("\n---\n"), "{}", res.output);
+    assert!(res.output.contains("(use \"git add"), "{}", res.output);
+    assert!(res.output.contains(&git), "{}", res.output);
+    assert!(res.output.contains(&ls), "{}", res.output);
+    assert!(res.output.contains(pwd), "{}", res.output);
+    assert_eq!(res.output, raw);
+}
+
+#[test]
+fn unlabeled_git_status_and_ls_stay_unsplit() {
+    let git = compound_git_status();
+    let ls = compound_ls();
+    let raw = format!("{}{}", git, ls);
+    let res = compact_at(2, "git status; ls -la", &raw);
+    assert_eq!(res.compactor_name, "passthrough");
+    assert_eq!(res.output, raw);
+    assert!(res.output.contains("(use \"git add"), "{}", res.output);
+}
+
+#[test]
+fn compound_mixed_cat_segment_keeps_file_body() {
+    let git = compound_git_status();
+    let ls = compound_ls();
+    let file_body = format!(
+        "pub fn main() {{\n{}}}\n",
+        "    println!(\"line\");\n".repeat(100)
+    );
+    let mixed = format!("{}{}", ls, file_body);
+    let raw = format!("{}---\n{}", git, mixed);
+    let res = compact_at(2, "git status; echo ---; ls -la; cat src/main.rs", &raw);
+    assert_eq!(res.compactor_name, "compound");
+    assert_eq!(
+        res.output,
+        format!("{}---\n{}", compact_at(2, "git status", &git).output, mixed)
+    );
+    assert!(res.output.contains(&file_body), "{}", res.output);
+}
+
+#[test]
+fn compound_trailing_marker_mismatch_passthrough() {
+    let git = compound_git_status();
+    let ls = compound_ls();
+    let pwd = "/repo\n";
+    let mixed = format!("{}{}", ls, pwd);
+    let cmd = "git status; echo ---; ls -la; pwd";
+
+    let raw = format!("{}{}", git, mixed);
+    let res = compact_at(2, cmd, &raw);
+    assert_eq!(res.compactor_name, "passthrough");
+    assert_eq!(res.output, raw);
+
+    let raw = format!("{}---\n{}---\n{}", git, ls, pwd);
+    let res = compact_at(2, cmd, &raw);
+    assert_eq!(res.compactor_name, "passthrough");
+    assert_eq!(res.output, raw);
 }
 
 #[test]
