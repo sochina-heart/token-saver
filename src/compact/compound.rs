@@ -254,10 +254,16 @@ fn is_cd_only(cmd: &str) -> bool {
 
 fn echo_marker(segment: &str) -> Option<String> {
     let argv = invocation_argv(segment)?;
-    if argv.len() != 2 || program_name(&argv[0]) != "echo" {
+    let marker = if argv.len() == 2 && program_name(&argv[0]) == "echo" {
+        argv[1].as_str()
+    } else if argv.len() == 3
+        && program_name(&argv[0]) == "printf"
+        && (argv[1] == "%s\\n" || argv[1] == "%s\n" || argv[1] == "%s")
+    {
+        argv[2].as_str()
+    } else {
         return None;
-    }
-    let marker = argv[1].as_str();
+    };
     if is_safe_echo_marker(marker) {
         Some(marker.to_string())
     } else {
@@ -265,17 +271,28 @@ fn echo_marker(segment: &str) -> Option<String> {
     }
 }
 
-/// Accept a single `echo` literal that starts with at least three `-` or `=`
-/// characters and otherwise contains only a conservative label charset.
+/// Accept a single `echo`/`printf` literal that starts with a dash, equals, or
+/// hash run and otherwise contains only a conservative label charset.
 fn is_safe_echo_marker(marker: &str) -> bool {
     if marker.len() < 3 {
         return false;
     }
-    if !(marker.starts_with("---") || marker.starts_with("===")) {
+    let prefixed = marker.starts_with("---")
+        || marker.starts_with("===")
+        || marker.starts_with("###")
+        || (marker.starts_with("--") && marker.ends_with("--") && marker.len() >= 5);
+    if !prefixed {
         return false;
     }
     marker.chars().all(|c| {
-        c == '-' || c == '=' || c == '_' || c == '.' || c == ' ' || c.is_ascii_alphanumeric()
+        c == '-'
+            || c == '='
+            || c == '_'
+            || c == '.'
+            || c == ' '
+            || c == ':'
+            || c == '#'
+            || c.is_alphanumeric()
     })
 }
 
@@ -370,5 +387,43 @@ mod tests {
 
         let both = vec!["---".to_string(), "===".to_string()];
         assert!(split_compound_output("a\n===\nb\n---\nc\n", &both).is_none());
+    }
+
+    #[test]
+    fn parses_labeled_and_expanded_markers() {
+        let plan = parse_compound_command("git status; echo ===GBK2; ls -la").unwrap();
+        assert_eq!(plan.commands, vec!["git status", "ls -la"]);
+        assert_eq!(plan.markers, vec!["===GBK2"]);
+
+        for (cmd, marker) in [
+            (
+                "git status; echo '--- repo status'; ls -la",
+                "--- repo status",
+            ),
+            ("git status; echo ====; ls -la", "===="),
+            ("git status; echo '=== OPS ==='; ls -la", "=== OPS ==="),
+            ("git status; echo \"---FILES---\"; ls -la", "---FILES---"),
+            ("git status; echo \"### 确认要点\"; ls", "### 确认要点"),
+            (
+                "git status; echo \"=== 确认要点 ===\"; ls",
+                "=== 确认要点 ===",
+            ),
+            ("git status; printf '%s\\n' '-- xxx --'; ls", "-- xxx --"),
+        ] {
+            let plan = parse_compound_command(cmd).unwrap_or_else(|| panic!("{}", cmd));
+            assert_eq!(plan.markers, vec![marker], "cmd {}", cmd);
+        }
+    }
+
+    #[test]
+    fn rejects_unsafe_echo_markers() {
+        for cmd in [
+            "git status; echo playwright; ls -la",
+            "git status; echo hi; ls -la",
+            "git status; echo ===$HOME; ls -la",
+            "git status; echo '=== $(ls)'; ls -la",
+        ] {
+            assert!(parse_compound_command(cmd).is_none(), "{}", cmd);
+        }
     }
 }

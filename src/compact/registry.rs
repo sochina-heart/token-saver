@@ -1,8 +1,9 @@
 use super::compact_git_listing::git_listing_keeps_raw_output;
 use super::compact_git_status::git_status_keeps_raw_output;
+use super::json_out::{looks_like_json_text, minify_json, truncate_json_array};
 use super::level::{
-    keeps_machine_readable_output, logical_line_count, normalize_output, protects_file_body,
-    truncate_unmatched, truncate_unmatched_chars, CompressionLevel,
+    keeps_yaml_output, logical_line_count, normalize_output, protects_file_body,
+    truncate_unmatched, truncate_unmatched_chars, wants_json_compaction, CompressionLevel,
 };
 use super::*;
 
@@ -94,12 +95,11 @@ impl Registry {
             if self.level.is_off() {
                 return passthrough(raw);
             }
-            if tool_name == "Bash"
-                && super::compound::command_uses_rtk(super::match_cmd::extract_command_str(
-                    tool_input,
-                ))
-            {
-                return passthrough(raw);
+            if tool_name == "Bash" {
+                let cmd = super::match_cmd::extract_command_str(tool_input);
+                if super::compound::command_uses_rtk(cmd) || super::match_cmd::unwraps_to_rtk(cmd) {
+                    return passthrough(raw);
+                }
             }
 
             let ctx = Context {
@@ -216,9 +216,12 @@ impl Registry {
             || protects_file_body(tool_name, tool_input)
             || git_status_keeps_raw_output(tool_name, tool_input)
             || git_listing_keeps_raw_output(tool_name, tool_input)
-            || keeps_machine_readable_output(tool_input, raw)
+            || keeps_yaml_output(tool_input)
         {
             return passthrough(raw);
+        }
+        if wants_json_compaction(tool_input, raw) {
+            return compact_json_output(self.level, raw);
         }
 
         let mut out = raw.to_string();
@@ -251,6 +254,30 @@ impl Registry {
             output: out,
             compactor_name: name.to_string(),
         }
+    }
+}
+
+fn compact_json_output(level: CompressionLevel, raw: &str) -> Result {
+    let Some(minified) = minify_json(raw) else {
+        return passthrough(raw);
+    };
+    let mut out = minified;
+    if level.truncate_unmatched() {
+        if let Some(truncated) = truncate_json_array(&out, level) {
+            out = truncated;
+        }
+    }
+    if out.len() >= raw.len() || (out == raw) {
+        return passthrough(raw);
+    }
+    if !looks_like_json_text(&out) || serde_json::from_str::<serde_json::Value>(out.trim()).is_err()
+    {
+        return passthrough(raw);
+    }
+    Result {
+        changed: true,
+        output: out,
+        compactor_name: "json".to_string(),
     }
 }
 

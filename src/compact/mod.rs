@@ -23,6 +23,7 @@ mod compact_pytest;
 mod compact_tree;
 mod compound;
 mod filter;
+mod json_out;
 pub mod level;
 pub mod match_cmd;
 mod registry;

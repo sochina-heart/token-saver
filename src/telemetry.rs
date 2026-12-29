@@ -294,4 +294,17 @@ mod tests {
         assert_eq!(parsed.tool_results[0].recall_id, "");
         assert_eq!(parsed.tool_results[0].recall_error, "");
     }
+
+    #[test]
+    fn old_log_defaults_new_cache_guard_fields() {
+        let old = r#"{"ts":123,"path":"/v1/responses","tool_results":[{"tool_use_id":"a","tool_name":"Bash","input_summary":"git status","original_chars":400,"compacted_chars":100,"saving_pct":75,"compactor":"git_status"}],"total_original_chars":400,"total_compacted_chars":100,"total_saving_pct":75,"level":2}"#;
+        let parsed: Entry = serde_json::from_str(old).unwrap();
+        assert!(!parsed.rewritten);
+        assert_eq!(parsed.rewrite_saved_chars, 0);
+        assert!(!parsed.history_frozen);
+        assert!(!parsed.cache_bypassed);
+        assert!(!parsed.below_threshold);
+        assert!(!parsed.rewrite_failed);
+        assert_eq!(parsed.session_key, "");
+    }
 }

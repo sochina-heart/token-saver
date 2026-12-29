@@ -193,29 +193,39 @@ pub fn logical_line_count(raw: &str) -> usize {
     }
 }
 
-/// JSON / YAML CLI output must stay parseable, so unmatched cleanup skips it.
-pub fn keeps_machine_readable_output(tool_input: &ToolInput, raw: &str) -> bool {
-    command_wants_machine_readable(extract_command_str(tool_input)) || looks_like_json_output(raw)
+/// YAML CLI output must stay parseable, so unmatched cleanup skips it.
+pub fn keeps_yaml_output(tool_input: &ToolInput) -> bool {
+    command_wants_yaml(extract_command_str(tool_input))
 }
 
-fn command_wants_machine_readable(cmd: &str) -> bool {
+/// JSON CLI output is compacted separately so the result stays parseable.
+pub fn wants_json_compaction(tool_input: &ToolInput, raw: &str) -> bool {
+    command_wants_json(extract_command_str(tool_input)) || looks_like_json_output(raw)
+}
+
+fn command_wants_json(cmd: &str) -> bool {
+    command_wants_format(cmd, "json")
+}
+
+fn command_wants_yaml(cmd: &str) -> bool {
+    command_wants_format(cmd, "yaml")
+}
+
+fn command_wants_format(cmd: &str, format: &str) -> bool {
     let parts = shell_split(cmd);
     let mut i = 0;
     while i < parts.len() {
         let part = parts[i].as_str();
-        if part == "--json"
-            || part.starts_with("--json=")
-            || part == "--output=json"
-            || part == "--output=yaml"
-            || part == "-o=json"
+        if format == "json"
+            && (part == "--json" || part.starts_with("--json=") || part == "-o=json")
         {
             return true;
         }
+        if part == format!("--output={format}") || part == format!("-o={format}") {
+            return true;
+        }
         if (part == "--output" || part == "-o")
-            && parts
-                .get(i + 1)
-                .map(|v| v == "json" || v == "yaml")
-                .unwrap_or(false)
+            && parts.get(i + 1).map(|v| v == format).unwrap_or(false)
         {
             return true;
         }

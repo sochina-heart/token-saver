@@ -1,4 +1,6 @@
-use super::match_cmd::{explicit_log_limit, extract_command_str, match_command, shell_split};
+use super::match_cmd::{
+    explicit_log_limit, extract_command_str, invocation_argv, match_command, shell_split,
+};
 use super::util::strip_ansi;
 use super::{Compactor, Context, ToolInput};
 
@@ -33,7 +35,11 @@ impl Compactor for GitReflogCompactor {
             .filter(|l| !l.trim().is_empty())
             .collect();
         let mut cap_n = ctx.limit(20);
-        let explicit = explicit_log_limit(extract_command_str(&ctx.tool_input));
+        let cmd = extract_command_str(&ctx.tool_input);
+        let resolved = invocation_argv(cmd)
+            .map(|argv| argv.join(" "))
+            .unwrap_or_else(|| cmd.to_string());
+        let explicit = explicit_log_limit(&resolved);
         if explicit > cap_n {
             cap_n = explicit;
         }

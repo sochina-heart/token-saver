@@ -53,6 +53,30 @@ pub fn invocation_argv(cmd: &str) -> Option<Vec<String>> {
     Some(unwrap_launchers(parts))
 }
 
+/// True when cd/var/for unwrapping reveals an `rtk` producer.
+pub fn unwraps_to_rtk(cmd: &str) -> bool {
+    let mut cur = cmd.trim().to_string();
+    loop {
+        if invokes_rtk(&cur) {
+            return true;
+        }
+        let trimmed = cur.trim();
+        if let Some(rest) = strip_cd_prefix(trimmed) {
+            cur = rest;
+            continue;
+        }
+        if let Some(rest) = strip_var_indirect(trimmed) {
+            cur = rest;
+            continue;
+        }
+        if let Some(rest) = strip_simple_for(trimmed) {
+            cur = rest;
+            continue;
+        }
+        return invokes_rtk(trimmed);
+    }
+}
+
 /// The single producer command string, or `None` when the command is compound.
 pub fn producer_command(cmd: &str) -> Option<String> {
     let mut cmd = cmd.trim().to_string();
@@ -66,6 +90,14 @@ pub fn producer_command(cmd: &str) -> Option<String> {
             return None;
         }
         if let Some(rest) = strip_cd_prefix(trimmed) {
+            cmd = rest;
+            continue;
+        }
+        if let Some(rest) = strip_var_indirect(trimmed) {
+            cmd = rest;
+            continue;
+        }
+        if let Some(rest) = strip_simple_for(trimmed) {
             cmd = rest;
             continue;
         }
@@ -260,9 +292,142 @@ fn unwrap_launchers(mut parts: Vec<String>) -> Vec<String> {
                 continue;
             }
         }
+        if prog == "nice" {
+            if let Some(rest) = peel_nice(&parts) {
+                parts = rest;
+                continue;
+            }
+        }
+        if prog == "nohup" {
+            if let Some(rest) = peel_nohup(&parts) {
+                parts = rest;
+                continue;
+            }
+        }
         break;
     }
     parts
+}
+
+fn peel_nice(parts: &[String]) -> Option<Vec<String>> {
+    let mut i = 1;
+    while i < parts.len() {
+        let p = parts[i].as_str();
+        if p == "--" {
+            i += 1;
+            break;
+        }
+        if p == "-n" || p == "--adjustment" {
+            i += 2;
+            continue;
+        }
+        if p.starts_with("--adjustment=") {
+            i += 1;
+            continue;
+        }
+        if p.starts_with('-') && p != "-" && p[1..].chars().all(|c| c.is_ascii_digit() || c == 'n')
+        {
+            i += 1;
+            continue;
+        }
+        break;
+    }
+    if i >= parts.len() {
+        return None;
+    }
+    Some(parts[i..].to_vec())
+}
+
+fn peel_nohup(parts: &[String]) -> Option<Vec<String>> {
+    let mut i = 1;
+    if i < parts.len() && parts[i] == "--" {
+        i += 1;
+    }
+    if i >= parts.len() {
+        return None;
+    }
+    Some(parts[i..].to_vec())
+}
+
+fn strip_var_indirect(cmd: &str) -> Option<String> {
+    let parts = shell_split(cmd);
+    if parts.len() < 4 {
+        return None;
+    }
+    let assign = parts[0].as_str();
+    let (name, value) = assign.split_once('=')?;
+    if !is_shell_ident(name) || !is_plain_command_word(value) {
+        return None;
+    }
+    if parts[1] != "&&" && parts[1] != ";" {
+        return None;
+    }
+    if !is_var_ref(&parts[2], name) {
+        return None;
+    }
+    let mut out = value.to_string();
+    for arg in parts.iter().skip(3) {
+        out.push(' ');
+        out.push_str(arg);
+    }
+    Some(out)
+}
+
+fn strip_simple_for(cmd: &str) -> Option<String> {
+    let trimmed = cmd.trim();
+    let rest = trimmed.strip_prefix("for ")?;
+    let (before_do, after_do) = split_once_keyword(rest, "do")?;
+    if !before_do.contains(" in ") {
+        return None;
+    }
+    let body = strip_trailing_done(after_do)?;
+    let body = body.trim().trim_end_matches(';').trim();
+    if body.is_empty() || has_top_level_compound(body) {
+        return None;
+    }
+    Some(body.to_string())
+}
+
+fn split_once_keyword<'a>(text: &'a str, keyword: &str) -> Option<(&'a str, &'a str)> {
+    let needle = format!(" {keyword} ");
+    if let Some(idx) = text.find(&needle) {
+        return Some((&text[..idx], &text[idx + needle.len()..]));
+    }
+    let needle = format!("; {keyword} ");
+    if let Some(idx) = text.find(&needle) {
+        return Some((&text[..idx], &text[idx + needle.len()..]));
+    }
+    let needle = format!("\n{keyword} ");
+    if let Some(idx) = text.find(&needle) {
+        return Some((&text[..idx], &text[idx + needle.len()..]));
+    }
+    None
+}
+
+fn strip_trailing_done(text: &str) -> Option<&str> {
+    let trimmed = text.trim();
+    trimmed
+        .strip_suffix("done")
+        .map(|s| s.trim_end_matches(';').trim_end())
+}
+
+fn is_shell_ident(name: &str) -> bool {
+    let mut chars = name.chars();
+    matches!(chars.next(), Some(c) if c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_plain_command_word(value: &str) -> bool {
+    !value.is_empty()
+        && !value.contains('$')
+        && !value.contains('`')
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '+' | '/'))
+}
+
+fn is_var_ref(token: &str, name: &str) -> bool {
+    token == format!("${name}") || token == format!("${{{name}}}")
 }
 
 fn peel_timeout(parts: &[String]) -> Option<Vec<String>> {

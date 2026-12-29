@@ -354,6 +354,7 @@ fn render(args: &GainArgs) -> Result<(), String> {
             args,
             loaded.extra_prompt,
             loaded.extra_cached,
+            &loaded.cache,
         ),
         "csv" => render_csv(&loaded.samples, args),
         _ => render_text(
@@ -361,6 +362,7 @@ fn render(args: &GainArgs) -> Result<(), String> {
             args,
             loaded.extra_prompt,
             loaded.extra_cached,
+            &loaded.cache,
         ),
     }
 }
@@ -369,6 +371,16 @@ struct LoadedGain {
     samples: Vec<Sample>,
     extra_prompt: usize,
     extra_cached: usize,
+    cache: CacheStats,
+}
+
+#[derive(Clone, Debug, Default)]
+struct CacheStats {
+    rewritten: usize,
+    bypassed: usize,
+    below_threshold: usize,
+    rewrite_failed: usize,
+    frozen: usize,
 }
 
 fn load_samples(args: &GainArgs) -> Result<LoadedGain, String> {
@@ -381,12 +393,14 @@ fn load_samples(args: &GainArgs) -> Result<LoadedGain, String> {
     let mut samples = Vec::new();
     let mut extra_prompt = 0usize;
     let mut extra_cached = 0usize;
+    let mut cache = CacheStats::default();
     for entry in entries {
         if let Some(scope) = scope.as_deref() {
             if !cwd_in_project(&entry.cwd, scope) {
                 continue;
             }
         }
+        cache.observe(&entry);
         if entry.tool_results.is_empty() {
             extra_prompt += entry.prompt_tokens as usize;
             extra_cached += entry.cached_tokens as usize;
@@ -398,7 +412,36 @@ fn load_samples(args: &GainArgs) -> Result<LoadedGain, String> {
         samples,
         extra_prompt,
         extra_cached,
+        cache,
     })
+}
+
+impl CacheStats {
+    fn observe(&mut self, entry: &Entry) {
+        if entry.rewritten {
+            self.rewritten += 1;
+        }
+        if entry.cache_bypassed {
+            self.bypassed += 1;
+        }
+        if entry.below_threshold {
+            self.below_threshold += 1;
+        }
+        if entry.rewrite_failed {
+            self.rewrite_failed += 1;
+        }
+        if entry.history_frozen {
+            self.frozen += 1;
+        }
+    }
+
+    fn any(&self) -> bool {
+        self.rewritten > 0
+            || self.bypassed > 0
+            || self.below_threshold > 0
+            || self.rewrite_failed > 0
+            || self.frozen > 0
+    }
 }
 
 fn samples_from_entry(entry: &Entry) -> Vec<Sample> {
@@ -708,6 +751,7 @@ fn render_text(
     args: &GainArgs,
     extra_prompt: usize,
     extra_cached: usize,
+    cache: &CacheStats,
 ) -> Result<(), String> {
     if samples.is_empty() && extra_prompt == 0 {
         if args.project {
@@ -779,6 +823,17 @@ fn render_text(
     outln!();
     outln!("Token counts are estimated as bytes / 4. The percentage is a tool-output size ratio.");
     outln!("Prompt cache hit includes the first turn and later turns that add new tool output.");
+    if cache.any() {
+        outln!(
+            "Cache guard: rewritten {}, bypassed {}, below threshold {}, rewrite failed {}, history frozen {}.",
+            cache.rewritten,
+            cache.bypassed,
+            cache.below_threshold,
+            cache.rewrite_failed,
+            cache.frozen
+        );
+        outln!("Changing level or config during a session can change new-turn bytes and cause one extra cache miss.");
+    }
     outln!();
 
     let by_command = group_by(samples, |s| s.command.clone());
@@ -1169,6 +1224,7 @@ fn render_json(
     args: &GainArgs,
     extra_prompt: usize,
     extra_cached: usize,
+    cache: &CacheStats,
 ) -> Result<(), String> {
     let mut t = totals(samples);
     t.prompt_tokens += extra_prompt;
@@ -1187,6 +1243,11 @@ fn render_json(
             "prompt_tokens": t.prompt_tokens,
             "cached_tokens": t.cached_tokens,
             "cache_hit_pct": pct(t.cached_tokens, t.prompt_tokens),
+            "rewritten_requests": cache.rewritten,
+            "cache_bypassed_requests": cache.bypassed,
+            "below_threshold_requests": cache.below_threshold,
+            "rewrite_failed_requests": cache.rewrite_failed,
+            "history_frozen_requests": cache.frozen,
         }),
     );
     out.insert(
@@ -1586,5 +1647,17 @@ mod tests {
         assert_eq!(period.len(), 1);
         assert_eq!(period[0].period, "2026-12-28");
         assert_eq!(period[0].commands, 2);
+    }
+
+    #[test]
+    fn primary_command_key_strips_cd_prefix_and_compound_tail() {
+        assert_eq!(
+            primary_command_key(&tr(
+                "Bash",
+                "cd /very/long/path && git status; echo ===X; ls",
+                "passthrough"
+            )),
+            "git status"
+        );
     }
 }

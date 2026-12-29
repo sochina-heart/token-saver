@@ -1,5 +1,6 @@
 use super::match_cmd::{
-    contains_flag, explicit_log_limit, extract_command_str, match_command, shell_split,
+    contains_flag, explicit_log_limit, extract_command_str, invocation_argv, match_command,
+    shell_split,
 };
 use super::util::{cap_head_lines, strip_ansi};
 use super::{Compactor, Context, GitDiffCompactor, ToolInput};
@@ -15,30 +16,38 @@ impl Compactor for GitLogCompactor {
         if tool_name != "Bash" {
             return false;
         }
-        let cmd = extract_command_str(tool_input);
-        if !match_command(cmd, "git", "log") {
+        let cmd = resolved_log_cmd(tool_input);
+        if !match_command(&cmd, "git", "log") {
             return false;
         }
-        !super::compact_git_listing::git_log_is_listing(cmd)
+        !super::compact_git_listing::git_log_is_listing(&cmd)
     }
 
     fn compact(&self, raw: &str, ctx: &Context) -> std::result::Result<String, String> {
         let raw = strip_ansi(raw);
-        let cmd = extract_command_str(&ctx.tool_input);
-        if has_patch_intent(cmd) {
-            if has_stat_intent(cmd) && !has_patch_flag(cmd) {
+        let cmd = resolved_log_cmd(&ctx.tool_input);
+        if has_patch_intent(&cmd) {
+            if has_stat_intent(&cmd) && !has_patch_flag(&cmd) {
                 return Ok(raw);
             }
             return GitDiffCompactor.compact(&raw, ctx);
         }
-        if has_log_intent_flags(cmd) {
+        if has_log_intent_flags(&cmd) {
             return Ok(raw);
         }
         if cmd.contains("--oneline") {
-            return Ok(compact_oneline(&raw, cmd, ctx));
+            return Ok(compact_oneline(&raw, &cmd, ctx));
         }
-        Ok(compact_full_log(&raw, cmd, ctx))
+        Ok(compact_full_log(&raw, &cmd, ctx))
     }
+}
+
+fn resolved_log_cmd(tool_input: &ToolInput) -> String {
+    let cmd = extract_command_str(tool_input);
+    if let Some(argv) = invocation_argv(cmd) {
+        return argv.join(" ");
+    }
+    super::match_cmd::producer_command(cmd).unwrap_or_else(|| cmd.to_string())
 }
 
 fn has_stat_intent(cmd: &str) -> bool {

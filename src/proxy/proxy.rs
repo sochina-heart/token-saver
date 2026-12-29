@@ -653,7 +653,7 @@ pub(super) fn archive_compaction(raw: &str, compacted: String) -> Result<(String
             return Err(e);
         }
     };
-    if !has_omission_marker(&compacted) {
+    if !has_omission_marker(&compacted) || compacted_json_body(&compacted) {
         return Ok((compacted, id));
     }
     let hint = format!("\n[token-saver recall: tks recall {}]", id);
@@ -674,10 +674,67 @@ pub(super) fn cache_session_key(req: &Value, cwd: &str) -> String {
         return format!("key:{}", key);
     }
     let cwd = cwd.trim();
+    let seed = conversation_seed(req);
+    if !seed.is_empty() {
+        let fp = recall::content_id(&seed);
+        if cwd.is_empty() {
+            return format!("conv:{fp}");
+        }
+        return format!("cwd:{cwd}#{fp}");
+    }
     if cwd.is_empty() {
         "default".to_string()
     } else {
         format!("cwd:{}", cwd)
+    }
+}
+
+fn compacted_json_body(text: &str) -> bool {
+    let (_, body, _) = split_codex_envelope(text);
+    let trimmed = body.trim();
+    (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && serde_json::from_str::<Value>(trimmed).is_ok()
+}
+
+fn conversation_seed(req: &Value) -> String {
+    if let Some(messages) = req.get("messages").and_then(Value::as_array) {
+        for message in messages {
+            if message.get("role").and_then(Value::as_str) == Some("user") {
+                let text = message_text(message.get("content"));
+                if !text.is_empty() {
+                    return text;
+                }
+            }
+        }
+    }
+    if let Some(input) = req.get("input").and_then(Value::as_array) {
+        for item in input {
+            if item.get("role").and_then(Value::as_str) == Some("user") {
+                let text = message_text(item.get("content"));
+                if !text.is_empty() {
+                    return text;
+                }
+            }
+        }
+    }
+    String::new()
+}
+
+fn message_text(content: Option<&Value>) -> String {
+    match content {
+        Some(Value::String(s)) => s.trim().to_string(),
+        Some(Value::Array(parts)) => parts
+            .iter()
+            .filter_map(|part| {
+                part.get("text")
+                    .and_then(Value::as_str)
+                    .or_else(|| part.as_str())
+            })
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n"),
+        _ => String::new(),
     }
 }
 
