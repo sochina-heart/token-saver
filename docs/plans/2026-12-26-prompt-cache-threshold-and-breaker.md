@@ -19,7 +19,7 @@
 包含：
 
 - 最小改写收益 `MIN_SAVED_CHARS = 16` 字符；不达标时不改请求字节，统计中 `compactor` 记为 `below_threshold`。
-- 会话键优先取请求中的 `prompt_cache_key` / `session_id` / `conversation_id`，否则使用 `cwd`，都为空时用 `default`。
+- 会话键优先取请求中的 `prompt_cache_key` / `session_id` / `conversation_id`；缺少显式键时使用 `cwd` 加首条 user 消息指纹，避免同目录多会话共享熔断状态。都为空时用 `default`。
 - 熔断条件：该会话曾出现 `cached_tokens > 0`；后续压缩请求（本轮确实减少了字符）满足 `prompt_tokens >= 1000` 且 `cached_tokens == 0` 连续 2 次。
 - 熔断后该会话 600 秒内跳过压缩，原始请求体透传；命中恢复或未压缩请求不计入零命中连击。
 

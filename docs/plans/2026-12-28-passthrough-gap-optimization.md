@@ -67,7 +67,7 @@
 ## 当前状态与实现记录
 
 - 2026-12-28：整理需求，未实现。数据来自本机当日 `proxy.jsonl` 分析；第 2–4 项待确认范围后实施。
-- 2026-12-28：按默认范围实现。带标签 marker 按 `---` / `===` 前缀加安全字面量切分；级别 4 对未匹配少行超长 Bash 输出按字符截断，JSON / `--output json` 透传；JSONL 增加改写、冻结、熔断、阈值字段，熔断请求也会落盘；`gain --failures` 文本按主命令聚合，JSON 保留 `by_command` 并新增 `by_primary_command`。待生成测试见 `docs/testing/2026-12-28-pending-passthrough-gap.md`。
+- 2026-12-28：按默认范围实现。带标签 marker 按 `---` / `===` 前缀加安全字面量切分；级别 4 对未匹配少行超长 Bash 输出按字符截断，JSON / `--output json` 透传；JSONL 增加改写、冻结、熔断、阈值字段，熔断请求也会落盘；`gain --failures` 文本按主命令聚合，JSON 保留 `by_command` 并新增 `by_primary_command`。对应测试已写入 `src/compact/tests.rs`、`src/compact/compound.rs`、`src/proxy/tests.rs`、`src/telemetry.rs`、`src/gain.rs` 和 `tests/gain_cli.rs`。
 - 2026-12-29：补充分析见 [压缩率与缓存命中率扩展优化](2026-12-29-compression-cache-hit-expansion.md)（JSON 无损压缩、命令匹配归一化、缓存命中稳定性）。
 
 ---
