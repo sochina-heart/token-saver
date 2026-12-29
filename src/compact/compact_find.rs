@@ -92,7 +92,9 @@ impl Compactor for FindCompactor {
 
         if ext_count.len() > 1 {
             let mut exts: Vec<(String, usize)> = ext_count.into_iter().collect();
-            exts.sort_by_key(|a| std::cmp::Reverse(a.1));
+            // Count first, then name, so tied extensions keep a stable order and
+            // the same truncated set across process restarts.
+            exts.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
             if exts.len() > max_extensions {
                 exts.truncate(max_extensions);
             }
