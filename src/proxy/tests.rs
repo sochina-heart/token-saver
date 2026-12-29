@@ -2498,3 +2498,215 @@ fn level_three_and_four_special_tools_stay_raw() {
         assert!(entry.unwrap().tool_results.is_empty(), "level {}", level);
     }
 }
+
+fn long_json_array_output() -> String {
+    let mut s = String::from("[\n");
+    for i in 0..180 {
+        if i > 0 {
+            s.push_str(",\n");
+        }
+        s.push_str(&format!(
+            "  {{\"id\":{i},\"name\":\"item-{i:04}\",\"n\":1e2}}"
+        ));
+    }
+    s.push_str("\n]\n");
+    s
+}
+
+#[test]
+fn json_truncation_records_recall_id_without_hint_line() {
+    let p = new_test_proxy_at_level("https://example.com", 4);
+    let raw = long_json_array_output();
+    assert!(raw.len() > 4000, "len {}", raw.len());
+    let body = build_responses_request_body(
+        "call_json_trunc",
+        "function_call",
+        "exec_command",
+        r#"{"cmd":"python3 dump_payload.py"}"#,
+        &raw,
+    );
+    let (out, entry) = p.process_request(&body, "POST", "/v1/responses", "application/json");
+    let entry = entry.expect("entry");
+    let tr = &entry.tool_results[0];
+    assert_eq!(tr.compactor, "json");
+    assert!(!tr.recall_id.is_empty());
+    assert_eq!(crate::recall::load(&tr.recall_id).unwrap(), raw);
+    let compacted = responses_output_text(&out);
+    assert!(
+        compacted.contains("... omitted ") && compacted.contains(" items ..."),
+        "{}",
+        compacted
+    );
+    assert!(!compacted.contains("[token-saver recall:"), "{}", compacted);
+    serde_json::from_str::<Value>(compacted.trim()).unwrap();
+}
+
+#[test]
+fn same_cwd_requests_with_different_first_user_messages_get_different_session_keys() {
+    let make = |user: &str| {
+        json!({
+            "cwd": "/repo",
+            "model": "gpt-5.4",
+            "input": [
+                {"role": "user", "content": user},
+                {"type": "function_call", "call_id": "call_sess", "name": "exec_command", "arguments": "{\"cmd\":\"git status\"}"},
+                {"type": "function_call_output", "call_id": "call_sess", "output": git_status_output()}
+            ]
+        })
+    };
+    let a = make("first task about cache");
+    let b = make("second task about json");
+    let key_a = cache_session_key(&a, "/repo");
+    let key_b = cache_session_key(&b, "/repo");
+    assert_ne!(key_a, key_b);
+    assert!(key_a.starts_with("cwd:/repo#"), "{}", key_a);
+    assert!(key_b.starts_with("cwd:/repo#"), "{}", key_b);
+
+    let p = new_test_proxy("https://example.com");
+    let (_, entry_a) = responses_request(&p, a);
+    let (_, entry_b) = responses_request(&p, b);
+    assert_eq!(entry_a.expect("a").session_key, key_a);
+    assert_eq!(entry_b.expect("b").session_key, key_b);
+}
+
+#[test]
+fn rewritten_request_records_cache_guard_fields() {
+    let p = new_test_proxy("https://example.com");
+    let raw = git_status_output();
+    let body = build_responses_request_body(
+        "call_rewritten",
+        "function_call",
+        "exec_command",
+        r#"{"cmd":"git status"}"#,
+        &raw,
+    );
+    let (out, entry) = p.process_request(&body, "POST", "/v1/responses", "application/json");
+    assert_ne!(out, body);
+    let entry = entry.expect("entry");
+    assert!(entry.rewritten);
+    assert!(entry.rewrite_saved_chars > 0);
+    assert!(entry.history_frozen);
+    assert!(!entry.below_threshold);
+    assert!(!entry.cache_bypassed);
+    let json = serde_json::to_value(&entry).unwrap();
+    assert_eq!(json["rewritten"], true);
+    assert!(json["rewrite_saved_chars"].as_u64().unwrap() > 0);
+    assert_eq!(json["history_frozen"], true);
+}
+
+#[test]
+fn below_threshold_keeps_original_request_bytes() {
+    let p = new_test_proxy("https://example.com");
+    let raw = "{ \"n\": 1 }\n";
+    let body = build_responses_request_body(
+        "call_below",
+        "function_call",
+        "exec_command",
+        r#"{"cmd":"python3 dump_payload.py"}"#,
+        raw,
+    );
+    let compacted = compact_expected(
+        &p,
+        "Bash",
+        json!({"command": "python3 dump_payload.py"}),
+        raw,
+    );
+    assert!(compacted.len() < raw.len());
+    assert!(raw.len() - compacted.len() < 16);
+    let (out, entry) = p.process_request(&body, "POST", "/v1/responses", "application/json");
+    assert_eq!(out, body);
+    let entry = entry.expect("entry");
+    assert!(entry.below_threshold);
+    assert!(entry.history_frozen);
+    assert!(!entry.rewritten);
+    assert_eq!(entry.tool_results[0].compactor, "below_threshold");
+    let json = serde_json::to_value(&entry).unwrap();
+    assert_eq!(json["below_threshold"], true);
+    assert_eq!(json["history_frozen"], true);
+}
+
+#[test]
+fn cache_bypassed_request_records_guard_fields() {
+    use super::cache_usage::CacheUsage;
+    let p = new_test_proxy("https://example.com");
+    let body = build_responses_request_body(
+        "call_bypass_fields",
+        "function_call",
+        "exec_command",
+        r#"{"cmd":"git status"}"#,
+        &git_status_output(),
+    );
+    let now = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    {
+        let mut guard = p.cache_guard.lock().unwrap();
+        guard.observe(
+            "default",
+            CacheUsage {
+                prompt_tokens: 5000,
+                cached_tokens: 4000,
+            },
+            true,
+            now,
+        );
+        guard.observe(
+            "default",
+            CacheUsage {
+                prompt_tokens: 5000,
+                cached_tokens: 0,
+            },
+            true,
+            now + 1,
+        );
+        guard.observe(
+            "default",
+            CacheUsage {
+                prompt_tokens: 5000,
+                cached_tokens: 0,
+            },
+            true,
+            now + 2,
+        );
+    }
+    let (out, entry) = p.process_request(&body, "POST", "/v1/responses", "application/json");
+    assert_eq!(out, body);
+    let entry = entry.expect("entry");
+    assert!(entry.cache_bypassed);
+    assert!(entry.history_frozen);
+    assert!(entry.tool_results.is_empty());
+    let json = serde_json::to_value(&entry).unwrap();
+    assert_eq!(json["cache_bypassed"], true);
+    assert_eq!(json["history_frozen"], true);
+}
+
+#[test]
+fn char_truncation_omission_marker_adds_recall_hint() {
+    let p = new_test_proxy_at_level("https://example.com", 4);
+    let raw = format!("{}\n", "x".repeat(4500));
+    let body = build_responses_request_body(
+        "call_char_trunc",
+        "function_call",
+        "exec_command",
+        r#"{"cmd":"echo longline"}"#,
+        &raw,
+    );
+    let (out, entry) = p.process_request(&body, "POST", "/v1/responses", "application/json");
+    let entry = entry.expect("entry");
+    let tr = &entry.tool_results[0];
+    assert_eq!(tr.compactor, "truncate");
+    assert!(!tr.recall_id.is_empty());
+    let compacted = responses_output_text(&out);
+    assert!(
+        compacted.contains("... omitted ") && compacted.contains(" chars ..."),
+        "{}",
+        compacted
+    );
+    assert!(
+        compacted.contains("[token-saver recall: tks recall "),
+        "{}",
+        compacted
+    );
+    assert!(compacted.contains(&tr.recall_id), "{}", compacted);
+}

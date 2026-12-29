@@ -1507,3 +1507,165 @@ fn gain_project_empty_log_reports_outside_and_missing_cwd_counts() {
     );
     assert!(!text.contains("No tracking data yet."), "{}", text);
 }
+
+#[test]
+fn gain_json_keeps_summary_fields_and_adds_cache_guard_counts() {
+    let home = temp_home("cache-guard-json");
+    let now = Local::now().timestamp();
+    let rewritten = json!({
+        "ts": now,
+        "path": "/v1/responses",
+        "tool_results": [result("r1", "Bash", "git status", 400, 100, "git_status")],
+        "total_original_chars": 400,
+        "total_compacted_chars": 100,
+        "total_saving_pct": 75,
+        "level": 2,
+        "cwd": "/w",
+        "rewritten": true,
+        "rewrite_saved_chars": 80,
+        "history_frozen": true
+    })
+    .to_string();
+    let bypassed = json!({
+        "ts": now + 1,
+        "path": "/v1/responses",
+        "tool_results": [],
+        "total_original_chars": 0,
+        "total_compacted_chars": 0,
+        "total_saving_pct": 0,
+        "level": 2,
+        "cwd": "/w",
+        "cache_bypassed": true,
+        "history_frozen": true
+    })
+    .to_string();
+    write_log_lines(&home, &[rewritten, bypassed]);
+
+    let json_out = run_gain(&home, &["--format", "json"]);
+    assert_ok(&json_out);
+    let parsed: Value = serde_json::from_str(&stdout_of(&json_out)).unwrap();
+    let summary = &parsed["summary"];
+    assert_eq!(summary["total_commands"], 1);
+    assert_eq!(summary["total_original_chars"], 400);
+    assert_eq!(summary["total_compacted_chars"], 100);
+    assert!(summary.get("prompt_tokens").is_some());
+    assert!(summary.get("cached_tokens").is_some());
+    assert!(summary.get("cache_hit_pct").is_some());
+    assert_eq!(summary["rewritten_requests"], 1);
+    assert_eq!(summary["cache_bypassed_requests"], 1);
+    assert_eq!(summary["history_frozen_requests"], 2);
+    assert_eq!(summary["below_threshold_requests"], 0);
+    assert_eq!(summary["rewrite_failed_requests"], 0);
+}
+
+#[test]
+fn gain_old_log_without_cache_fields_still_loads() {
+    let home = temp_home("old-cache-fields");
+    let old = r#"{"ts":1750000000,"path":"/v1/responses","tool_results":[{"tool_use_id":"a","tool_name":"Bash","input_summary":"git status","original_chars":400,"compacted_chars":100,"saving_pct":75,"compactor":"git_status"}],"total_original_chars":400,"total_compacted_chars":100,"total_saving_pct":75,"level":2}"#.to_string();
+    write_log_lines(&home, &[old]);
+    let json_out = run_gain(&home, &["--format", "json"]);
+    assert_ok(&json_out);
+    let parsed: Value = serde_json::from_str(&stdout_of(&json_out)).unwrap();
+    assert_eq!(parsed["summary"]["total_commands"], 1);
+    assert_eq!(parsed["summary"]["rewritten_requests"], 0);
+    assert_eq!(parsed["summary"]["cache_bypassed_requests"], 0);
+    assert_eq!(parsed["summary"]["history_frozen_requests"], 0);
+}
+
+#[test]
+fn gain_failures_groups_by_primary_command() {
+    let home = temp_home("primary-failures");
+    let now = Local::now().timestamp();
+    write_log_lines(
+        &home,
+        &[entry_json(
+            now,
+            "/w",
+            vec![result(
+                "r1",
+                "Bash",
+                "cd /very/long/path && git status; echo ===X; ls",
+                100,
+                100,
+                "passthrough",
+            )],
+        )],
+    );
+    let failures = stdout_of(&run_gain(&home, &["--failures"]));
+    let top = failures
+        .split("Recent Passthrough")
+        .next()
+        .expect("top commands section");
+    assert!(top.contains("git status"), "{}", failures);
+    assert!(!top.contains("cd /very/long/path"), "{}", failures);
+
+    let failures_json = run_gain(&home, &["--failures", "--format", "json"]);
+    assert_ok(&failures_json);
+    let parsed: Value = serde_json::from_str(&stdout_of(&failures_json)).unwrap();
+    assert!(parsed["by_command"].as_array().unwrap().len() >= 1);
+    let primary = parsed["by_primary_command"].as_array().unwrap();
+    assert!(
+        primary.iter().any(|row| row["name"] == "git status"),
+        "{}",
+        parsed
+    );
+}
+
+#[test]
+fn gain_failures_all_commands_lists_every_primary_group() {
+    let home = temp_home("all-commands");
+    let now = Local::now().timestamp();
+    let mut results = Vec::new();
+    for i in 0..12 {
+        results.push(result(
+            &format!("r{i}"),
+            "Bash",
+            &format!("tool{i:02} run"),
+            40,
+            40,
+            "passthrough",
+        ));
+    }
+    write_log_lines(&home, &[entry_json(now, "/w", results)]);
+
+    let top = stdout_of(&run_gain(&home, &["--failures"]));
+    let top_section = top
+        .split("Recent Passthrough")
+        .next()
+        .expect("top commands section");
+    let shown = (0..12)
+        .filter(|i| top_section.contains(&format!("tool{i:02}")))
+        .count();
+    assert_eq!(shown, 10, "{}", top);
+
+    let all = stdout_of(&run_gain(&home, &["--failures", "--all-commands"]));
+    let all_section = all
+        .split("Recent Passthrough")
+        .next()
+        .expect("all commands section");
+    for i in 0..12 {
+        assert!(all_section.contains(&format!("tool{i:02}")), "{}", all);
+    }
+}
+
+#[test]
+fn gain_text_explains_prompt_cache_hit_rate() {
+    let home = temp_home("cache-hit-note");
+    let now = Local::now().timestamp();
+    write_log_lines(
+        &home,
+        &[entry_json(
+            now,
+            "/w",
+            vec![result("r1", "Bash", "git status", 400, 100, "git_status")],
+        )],
+    );
+    let text = stdout_of(&run_gain(&home, &[]));
+    assert!(
+        text.contains(
+            "Prompt cache hit includes the first turn and later turns that add new tool output."
+        ),
+        "{}",
+        text
+    );
+}

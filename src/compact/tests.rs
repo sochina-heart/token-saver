@@ -5258,3 +5258,368 @@ fn cargo_test_x_still_compacts_and_verbose_passthrough() {
     assert!(!verbose.changed);
     assert_eq!(verbose.output, raw);
 }
+
+fn unmatched_json_cmd() -> &'static str {
+    "python3 dump_payload.py"
+}
+
+fn pretty_json_object() -> String {
+    "{\n  \"z\": 1,\n  \"a\": 1e2,\n  \"nested\": {\n    \"b\": true\n  }\n}\n".to_string()
+}
+
+fn long_json_array() -> String {
+    let mut s = String::from("[\n");
+    for i in 0..180 {
+        if i > 0 {
+            s.push_str(",\n");
+        }
+        s.push_str(&format!(
+            "  {{\"id\":{i},\"name\":\"item-{i:04}\",\"n\":1e2}}"
+        ));
+    }
+    s.push_str("\n]\n");
+    s
+}
+
+fn long_json_object() -> String {
+    let mut s = String::from("{\n");
+    for i in 0..220 {
+        s.push_str(&format!("  \"k{i:03}\": \"{}\",\n", "v".repeat(18)));
+    }
+    s.push_str("  \"end\": 1e2\n}\n");
+    s
+}
+
+fn long_single_line(fill: char, n: usize) -> String {
+    format!("{}\n", fill.to_string().repeat(n))
+}
+
+#[test]
+fn unmatched_pretty_json_minifies_and_keeps_tokens() {
+    let raw = pretty_json_object();
+    let res = compact_at(2, unmatched_json_cmd(), &raw);
+    assert_eq!(res.compactor_name, "json");
+    assert!(res.changed);
+    assert!(res.output.len() < raw.len(), "{}", res.output);
+    serde_json::from_str::<serde_json::Value>(res.output.trim()).unwrap();
+    assert!(res.output.contains("1e2"), "{}", res.output);
+    assert!(!res.output.contains("100"), "{}", res.output);
+    let z = res.output.find("\"z\"").expect("z");
+    let a = res.output.find("\"a\"").expect("a");
+    let nested = res.output.find("\"nested\"").expect("nested");
+    let b = res.output.find("\"b\"").expect("b");
+    assert!(z < a && a < nested && nested < b, "{}", res.output);
+}
+
+#[test]
+fn compact_json_passthrough_is_repeat_stable() {
+    let raw = "{\"z\":1,\"a\":1e2,\"nested\":{\"b\":true}}\n";
+    let first = compact_at(4, unmatched_json_cmd(), raw);
+    assert_eq!(first.compactor_name, "passthrough");
+    assert_eq!(first.output, raw);
+    assert!(!first.changed);
+    let second = compact_at(4, unmatched_json_cmd(), &first.output);
+    assert_eq!(second.output, first.output);
+    assert_eq!(second.output.as_bytes(), raw.as_bytes());
+}
+
+#[test]
+fn level_four_long_json_array_truncates_items_and_stays_parseable() {
+    let raw = long_json_array();
+    assert!(raw.len() > 4000, "len {}", raw.len());
+    let res = compact_at(4, unmatched_json_cmd(), &raw);
+    assert_eq!(res.compactor_name, "json", "{}", res.output);
+    assert!(res.changed);
+    assert!(
+        res.output.contains("... omitted ") && res.output.contains(" items ..."),
+        "{}",
+        res.output
+    );
+    serde_json::from_str::<serde_json::Value>(res.output.trim()).unwrap();
+    assert!(res.output.len() < raw.len());
+    assert!(res.output.contains("1e2"), "{}", res.output);
+
+    let low = compact_at(2, unmatched_json_cmd(), &raw);
+    assert_eq!(low.compactor_name, "json");
+    assert!(!low.output.contains("omitted"), "{}", low.output);
+    serde_json::from_str::<serde_json::Value>(low.output.trim()).unwrap();
+}
+
+#[test]
+fn long_json_object_only_minifies() {
+    let raw = long_json_object();
+    assert!(raw.len() > 4000, "len {}", raw.len());
+    let res = compact_at(4, unmatched_json_cmd(), &raw);
+    assert_eq!(res.compactor_name, "json", "{}", res.output);
+    assert!(res.changed);
+    assert!(!res.output.contains("omitted"), "{}", res.output);
+    assert!(!res.output.contains("... omitted"), "{}", res.output);
+    serde_json::from_str::<serde_json::Value>(res.output.trim()).unwrap();
+    assert!(res.output.contains("1e2"), "{}", res.output);
+    assert!(res.output.starts_with("{\"k000\":"), "{}", res.output);
+    assert!(res.output.len() < raw.len());
+}
+
+#[test]
+fn json_file_rtk_and_yaml_stay_passthrough() {
+    let json = pretty_json_object();
+    for cmd in ["cat data.json", "rtk python3 dump_payload.py"] {
+        let res = compact_at(4, cmd, &json);
+        assert_eq!(res.compactor_name, "passthrough", "cmd {}", cmd);
+        assert_eq!(res.output, json, "cmd {}", cmd);
+        assert!(!res.changed, "cmd {}", cmd);
+    }
+    let yaml = "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: demo\n";
+    let res = compact_at(4, "mycli dump --output yaml", yaml);
+    assert_eq!(res.compactor_name, "passthrough");
+    assert_eq!(res.output, yaml);
+    assert!(!res.changed);
+}
+
+#[test]
+fn unwrapped_git_log_commands_match_git_log() {
+    let raw = std::process::Command::new("git")
+        .args(["log", "-n", "12"])
+        .current_dir(env!("CARGO_MANIFEST_DIR"))
+        .output()
+        .expect("git log");
+    assert!(raw.status.success(), "git log failed");
+    let raw = String::from_utf8_lossy(&raw.stdout).into_owned();
+    assert!(raw.contains("commit "), "{}", raw);
+    let direct = compact_at(2, "git log", &raw);
+    assert_eq!(direct.compactor_name, "git_log");
+    for cmd in [
+        r#"M=git && "$M" log"#,
+        "nice -n 10 git log",
+        "nohup git log",
+        "for f in a b; do git log; done",
+    ] {
+        assert_cmd_compactor(cmd, "git_log");
+        let res = compact_at(2, cmd, &raw);
+        assert_eq!(res.compactor_name, "git_log", "cmd {}", cmd);
+        assert_eq!(res.output, direct.output, "cmd {}", cmd);
+    }
+}
+
+#[test]
+fn nice_wrapper_does_not_raise_git_reflog_cap() {
+    let mut raw = String::new();
+    for i in 0..25 {
+        raw.push_str(&format!("abc{:05} HEAD@{{{}}}: commit: msg {}\n", i, i, i));
+    }
+    let direct = compact_at(2, "git reflog", &raw);
+    assert_eq!(direct.compactor_name, "git_reflog");
+    assert!(direct.output.contains("... +"), "{}", direct.output);
+    let wrapped = compact_at(2, "nice -n 30 git reflog", &raw);
+    assert_eq!(wrapped.compactor_name, "git_reflog");
+    assert_eq!(wrapped.output, direct.output);
+    let raised = compact_at(2, "git reflog -n 30", &raw);
+    assert_eq!(raised.output, raw);
+}
+
+#[test]
+fn default_expansion_assignment_is_not_treated_as_program_name() {
+    let cmd = r#"M="${MULTICA_CLI_PATH:-multica}" && "$M" issue list"#;
+    assert!(!match_command(cmd, "multica", "issue"));
+    assert_cmd_compactor(cmd, "passthrough");
+    let res = compact_at(2, cmd, "issue one\nissue two\n");
+    assert_eq!(res.compactor_name, "passthrough");
+    assert_eq!(res.output, "issue one\nissue two\n");
+}
+
+#[test]
+fn expanded_compound_markers_split_segments() {
+    let git = compound_git_status();
+    let ls = compound_ls();
+    let cases = [
+        ("git status; echo \"### 确认要点\"; ls", "### 确认要点"),
+        (
+            "git status; echo \"=== 确认要点 ===\"; ls",
+            "=== 确认要点 ===",
+        ),
+        ("git status; printf '%s\\n' '-- xxx --'; ls", "-- xxx --"),
+    ];
+    for (cmd, marker) in cases {
+        let raw = format!("{}{}\n{}", git, marker, ls);
+        let res = compact_at(2, cmd, &raw);
+        assert_eq!(res.compactor_name, "compound", "cmd {}", cmd);
+        assert_eq!(
+            res.output,
+            format!(
+                "{}{}\n{}",
+                compact_at(2, "git status", &git).output,
+                marker,
+                compact_at(2, "ls", &ls).output
+            ),
+            "cmd {}",
+            cmd
+        );
+        assert!(res.output.len() < raw.len(), "cmd {}", cmd);
+    }
+}
+
+#[test]
+fn labeled_gbk2_compound_splits_and_keeps_separator() {
+    let git = compound_git_status();
+    let ls = compound_ls();
+    let raw = format!("{}===GBK2\n{}", git, ls);
+    let res = compact_at(2, "git status; echo ===GBK2; ls -la", &raw);
+    assert_eq!(res.compactor_name, "compound");
+    assert_eq!(
+        res.output,
+        format!(
+            "{}===GBK2\n{}",
+            compact_at(2, "git status", &git).output,
+            compact_at(2, "ls -la", &ls).output
+        )
+    );
+    assert!(res.output.contains("===GBK2\n"));
+}
+
+#[test]
+fn labeled_compound_marker_variants_split() {
+    let git = compound_git_status();
+    let ls = compound_ls();
+    let cases = [
+        (
+            "git status; echo '--- repo status'; ls -la",
+            "--- repo status",
+        ),
+        ("git status; echo ====; ls -la", "===="),
+        ("git status; echo '=== OPS ==='; ls -la", "=== OPS ==="),
+        ("git status; echo \"---FILES---\"; ls -la", "---FILES---"),
+    ];
+    for (cmd, marker) in cases {
+        let raw = format!("{}{}\n{}", git, marker, ls);
+        let res = compact_at(2, cmd, &raw);
+        assert_eq!(res.compactor_name, "compound", "cmd {}", cmd);
+        assert!(res.output.contains(&format!("{}\n", marker)), "cmd {}", cmd);
+        assert_eq!(
+            res.output,
+            format!(
+                "{}{}\n{}",
+                compact_at(2, "git status", &git).output,
+                marker,
+                compact_at(2, "ls -la", &ls).output
+            ),
+            "cmd {}",
+            cmd
+        );
+    }
+}
+
+#[test]
+fn unsafe_echo_markers_keep_whole_output() {
+    let git = compound_git_status();
+    let ls = compound_ls();
+    let raw = format!("{}{}", git, ls);
+    for cmd in [
+        "git status; echo playwright; ls -la",
+        "git status; echo hi; ls -la",
+        "git status; echo ===$HOME; ls -la",
+        "git status; echo '=== $(ls)'; ls -la",
+    ] {
+        let res = compact_at(2, cmd, &raw);
+        assert_eq!(res.compactor_name, "passthrough", "cmd {}", cmd);
+        assert_eq!(res.output, raw, "cmd {}", cmd);
+        assert!(!res.changed, "cmd {}", cmd);
+    }
+}
+
+#[test]
+fn labeled_compound_marker_mismatch_passthrough() {
+    let git = compound_git_status();
+    let ls = compound_ls();
+    let raw = format!("{}{}", git, ls);
+    let res = compact_at(2, "git status; echo ===GBK2; ls -la", &raw);
+    assert_eq!(res.compactor_name, "passthrough");
+    assert_eq!(res.output, raw);
+
+    let raw = format!("{}===GBK2\n{}===GBK2\n", git, ls);
+    let res = compact_at(2, "git status; echo ===GBK2; ls -la", &raw);
+    assert_eq!(res.compactor_name, "passthrough");
+    assert_eq!(res.output, raw);
+}
+
+#[test]
+fn labeled_compound_keeps_protected_file_read_segment() {
+    let git = compound_git_status();
+    let file_body = format!(
+        "pub fn main() {{\n{}}}\n",
+        "    println!(\"line\");\n".repeat(100)
+    );
+    let raw = format!("{}===GBK2\n{}", git, file_body);
+    for level in [2, 4] {
+        let res = compact_at(level, "git status; echo ===GBK2; cat src/main.rs", &raw);
+        assert_eq!(res.compactor_name, "compound", "level {}", level);
+        assert_eq!(
+            res.output,
+            format!(
+                "{}===GBK2\n{}",
+                compact_at(level, "git status", &git).output,
+                file_body
+            ),
+            "level {}",
+            level
+        );
+    }
+}
+
+#[test]
+fn level_four_single_line_over_4000_chars_is_truncated() {
+    let raw = long_single_line('x', 4500);
+    assert!(raw.len() > 4000);
+    let res = compact_at(4, "echo longline", &raw);
+    assert_eq!(res.compactor_name, "truncate", "{}", res.output);
+    assert!(res.changed);
+    assert!(
+        res.output.contains("... omitted ") && res.output.contains(" chars ..."),
+        "{}",
+        res.output
+    );
+    assert!(res.output.len() <= raw.len());
+}
+
+#[test]
+fn level_two_single_line_over_4000_chars_passthrough() {
+    let raw = long_single_line('x', 4500);
+    let res = compact_at(2, "echo longline", &raw);
+    assert_eq!(res.compactor_name, "passthrough");
+    assert_eq!(res.output, raw);
+    assert!(!res.changed);
+}
+
+#[test]
+fn level_four_protected_outputs_are_not_char_truncated() {
+    let raw = long_single_line('y', 4500);
+    for cmd in [
+        "cat /tmp/app.log",
+        "rtk read src/main.rs",
+        "mycli dump --output yaml",
+    ] {
+        let res = compact_at(4, cmd, &raw);
+        assert_eq!(res.compactor_name, "passthrough", "cmd {}", cmd);
+        assert_eq!(res.output, raw, "cmd {}", cmd);
+        assert!(!res.changed, "cmd {}", cmd);
+    }
+    let json = long_json_array();
+    let res = compact_at(4, unmatched_json_cmd(), &json);
+    assert_eq!(res.compactor_name, "json");
+    serde_json::from_str::<serde_json::Value>(res.output.trim()).unwrap();
+    assert!(!res.output.contains(" chars ..."), "{}", res.output);
+}
+
+#[test]
+fn level_four_info_few_line_logs_still_char_truncate() {
+    let raw = format!("[INFO] {}\n[INFO] done\n", "z".repeat(4500));
+    assert!(raw.len() > 4000);
+    let res = compact_at(4, "echo info-log", &raw);
+    assert_eq!(res.compactor_name, "truncate", "{}", res.output);
+    assert!(
+        res.output.contains("... omitted ") && res.output.contains(" chars ..."),
+        "{}",
+        res.output
+    );
+    assert!(res.output.starts_with("[INFO] "), "{}", res.output);
+    assert!(res.output.len() <= raw.len());
+}
