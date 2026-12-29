@@ -1,6 +1,6 @@
 # 已内置的压缩器
 
-针对 Bash 命令输出。code mode 的 `exec` 会先抽出单条 `exec_command` 或可识别的 MCP 远程 shell 命令，再走同一套压缩器。单一生产者直接压缩；`cd <dir> &&`、环境变量赋值、`timeout`、`sudo`、`env`、`nice`、`nohup` 前缀可以保留。常量赋值后的间接调用（如 `M=git && "$M" log`）和单命令 `for` 循环会按内层命令匹配。带 `rtk` 前缀（或复合命令任一段以 `rtk` 开头）的命令整段透传，不二次压缩 rtk 的输出。用 `echo` 或 `printf '%s\n'` 输出的安全分隔标记（以至少三个 `-`、`=` 或 `#` 开头，或 `-- 标签 --` 形式，可带中文标签，例如 `---`、`===`、`====`、`===GBK2`、`### 确认要点`、`-- xxx --`）的复合命令会按分隔线切开，对每段分别匹配压缩器后再原样拼回分隔线；输出中找不到对应分隔线或段数对不上时整段透传（级别 3/4 仍按未匹配规则清理）。
+针对 Bash 命令输出。code mode 的 `exec` 会先抽出单条 `exec_command` 或可识别的 MCP 远程 shell 命令，再走同一套压缩器。单一生产者直接压缩；`cd <dir> &&`、环境变量赋值、`timeout`、`sudo`、`env`、`nice`、`nohup` 前缀可以保留。常量赋值后的间接调用（如 `M=git && "$M" log`）和单命令 `for` 循环会按内层命令匹配。带 `rtk` 前缀（或复合命令任一段以 `rtk` 开头）的命令整段透传，不二次压缩 rtk 的输出。用 `echo` 或 `printf '%s\n'` 输出的安全分隔标记（以至少三个 `-`、`=` 或 `#` 开头，或 `-- 标签 --` 形式，可带中文标签，例如 `---`、`===`、`====`、`===GBK2`、`### 确认要点`、`-- xxx --`）的复合命令会按分隔线切开。标记之间若只有一条命令，该段分别匹配压缩器；若同一区间里有多条连续命令，该段保持混合输出，只按未匹配规则清理。分隔线原样拼回；输出中找不到对应分隔线或标记数量对不上时整段透传（级别 3/4 仍按未匹配规则清理）。
 
 - `git status`（跳过 `--porcelain` / `-s` / `-sb` / `-z` 等机器可读格式，以及 `-v` / `--verbose` 带 diff 的输出；`--ignored` 的忽略文件和 `--show-stash` 的 stash 提示保持原分类）
 - `git diff`、`git show`。`git show` 只有在输出是 unified diff 时才按 diff 规则压缩；`git show HEAD:path` 这类 blob 内容保持原文。`--stat` / `--numstat` / `--shortstat` / `--name-only` / `--name-status` / `--summary` / `--raw` / `--dirstat` 这类文件列表和变更统计保持原文，级别 3/4 也不截断
@@ -8,7 +8,7 @@
 - `git branch`、`git reflog`、`git stash list`
 - `ls`（短列表、`-l`、`-R`）
 - `grep` / `rg`
-- `find`
+- `find`：多种扩展名时按文件数从多到少排列；计数相同时按扩展名升序。超出当前级别上限时截掉排在后面的扩展名，同一输入在不同进程里得到相同字节
 - `tree`
 - `mvn` / `mvnw`、`mvnd`、`gradle` / `gradlew`
 - `cargo test` / `build` / `check` / `clippy` / `nextest`
@@ -31,14 +31,15 @@
 
 当复合命令用 `echo` 输出安全分隔标记时，token-saver 会：
 
-- 按顶层 `;` / `&&` / `||` / 换行拆出命令段，只接受 `命令 - 分隔标记 - 命令` 交替结构；`cd <dir> &&` 前缀并入后续命令
+- 按顶层 `;` / `&&` / `||` / 换行拆出命令段，用安全分隔标记分组；`cd <dir> &&` 前缀并入后续命令
 - 分隔标记是 `echo` 或 `printf '%s\n'` 后的单个安全字面量：以至少三个 `-`、`=` 或 `#` 开头，或 `-- 标签 --` 形式，后面可跟字母、数字、空格、中文、`_`、`.`、`:`、`-`、`=`、`#`。`---`、`===`、`====`、`===GBK2`、`--- repo status`、`=== OPS ===`、`### 确认要点`、`-- xxx --` 都算；`echo playwright`、带变量或命令替换的 `echo` 不算
-- 按输出中独立的 marker 行切开输出，要求命令行与输出片段一一对应
-- 每段单独复用对应压缩器并沿用当前压缩级别，文件读取段（`cat` / `sed` / `nl` / `head` 等）保持原文，分隔线原样拼回
+- 按输出中独立的 marker 行切开输出，标记数量和顺序必须对得上
+- 标记之间只有一条命令时，该段单独复用对应压缩器并沿用当前压缩级别；同一区间有多条连续命令时，该段不二次切分，只按未匹配规则清理
+- 文件读取段（`cat` / `sed` / `nl` / `head` 等）保持原文；混合段里只要含文件读取，该段也保持原文。分隔线原样拼回
 - 标记缺失、数量或顺序不匹配，以及命令替换、子 shell、花括号、heredoc、后台 `&`、续行等无法可靠切分时整段透传；单段压缩器报错或结果变长时仅该段回退原文，最终不会比原文更长
 - 统计中的 `compactor` 记为 `compound`
 
-示例：`git status; echo ---; ls -la` 的输出会按 `---` 切成两段，分别走 `git_status` 与 `ls` 压缩器。`git status; echo ===GBK2; ls -la` 同样按 `===GBK2` 切开。
+示例：`git status; echo ---; ls -la` 的输出会按 `---` 切成两段，分别走 `git_status` 与 `ls` 压缩器。`git status; echo ===GBK2; ls -la` 同样按 `===GBK2` 切开。`git status; echo ---; ls -la; pwd` 也会按 `---` 切开，但后一段是 `ls` 与 `pwd` 的混合输出，不再按 `ls` 压缩器处理。
 
 压缩器返回错误或发生 panic 时回退原文并继续处理请求，统计中 `compactor` 记为 `<compactor>/error`（复合命令单段 panic 只回退该段原文）。压缩结果比原始输出更长，或节省不足 16 字符时，会放弃改写并原样返回（后者统计中 `compactor` 记为 `below_threshold`）。各级共用同一套匹配和压缩器，只调整保留上限；后续新增命令压缩器按自己的默认上限调用 `Context::limit`，不必改一张全局阈值表。
 
@@ -46,7 +47,7 @@
 
 发行版本号写在仓库根目录的 `VERSION` 文件中，格式为 `YYYY.MM.DD.HH.MM.SS`。`--version` 和 `GET /health` 都使用这个版本号。
 
-尚未实现的 P2 命令与后续实施顺序见 [命令覆盖需求](../requirements-command-coverage.md)，复合命令分段压缩需求与实现记录见 [复合命令分段压缩](../plans/2026-12-25-compound-command-compaction.md)。
+尚未实现的 P2 命令与后续实施顺序见 [命令覆盖需求](../requirements-command-coverage.md)，复合命令分段压缩需求与实现记录见 [复合命令分段压缩](../plans/2026-12-25-compound-command-compaction.md)，带标记但含连续命令的切分见 [带标记复合命令的连续命令段](../plans/2026-12-29-compound-trailing-commands.md)。
 
 ---
 

@@ -27,6 +27,7 @@
 | [压缩器 panic 兜底](plans/2026-12-27-compactor-panic-fallback.md) | 压缩器匹配或压缩 panic 时回退原文并记 `<compactor>/error` |
 | [透传缺口优化](plans/2026-12-28-passthrough-gap-optimization.md) | 带标签分隔符复合命令切分、单行超长输出截断、缓存 miss 遥测与统计口径改进 |
 | [压缩率与缓存命中率扩展优化](plans/2026-12-29-compression-cache-hit-expansion.md) | JSON 无损压缩与字符阈值截断、命令匹配归一化、缓存命中稳定性与回归护栏 |
+| [带标记复合命令的连续命令段](plans/2026-12-29-compound-trailing-commands.md) | 有分隔标记但含连续命令时按标记切开，混合段不二次切分 |
 
 ## 安全与扫描
 
