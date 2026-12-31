@@ -82,6 +82,7 @@ tks gain
 | [压缩器 panic 兜底](docs/plans/2026-12-27-compactor-panic-fallback.md) | 压缩器匹配或压缩 panic 时回退原文并记 `<compactor>/error` |
 | [透传缺口优化](docs/plans/2026-12-28-passthrough-gap-optimization.md) | 带标签分隔符复合命令切分、单行超长输出截断、缓存 miss 遥测与统计口径改进 |
 | [压缩率与缓存命中率扩展优化](docs/plans/2026-12-29-compression-cache-hit-expansion.md) | JSON 无损压缩与字符阈值截断、命令匹配归一化、缓存命中稳定性与回归护栏 |
+| [压缩覆盖率与透传归因改进](docs/plans/2026-12-31-compression-coverage-and-diagnostics.md) | JSON 失败回退截断、非 Bash 查询工具覆盖、透传原因标记与统计可读性、日志轮转 |
 | [代码扫描与安全扫描报告](docs/cs/2026-12-27-code-security-scan.md) | 2026-12-27 扫描结果、已修复项与剩余可接受告警归档 |
 | [版本说明](docs/release-notes.md) | 当前版本内容与版本号规则 |
 
