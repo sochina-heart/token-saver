@@ -1,6 +1,6 @@
 # 压缩覆盖率与透传归因改进
 
-- **状态**：待实现（2026-12-31 需求整理）
+- **状态**：部分实现（2026-12-31；第 1、3、5 项已做，第 2、4 项评估后不做）
 - **优先级**：P0（第 1 项）、P1（第 2–3 项）、P2（第 4 项）、P3（第 5 项）
 - **预期实现位置**：`src/compact/registry.rs`、`src/proxy/proxy.rs`、`src/telemetry.rs`、`src/gain.rs`
 - **数据依据**：2026-12-28 09:57–12-31 10:46 本机 `proxy.jsonl` 分析（2420 条请求、2977 个工具结果、24 个工作目录）
@@ -22,25 +22,29 @@
 - Codex 执行 `--output json` 命令，但输出超过上游 `exec_command` 上限（日志中多次出现恰好 40215 字符）或输出经管道/标签混合后不是完整 JSON，期望仍能安全截断并用 `recall` 回取原文。
 - 通过 dbx MCP 查询数据库，返回大段表格/JSON 结果，期望对低信息密度部分做无损或安全压缩。
 - 排查「为什么这条大输出没被压缩」时，能从 `proxy.jsonl` 与 `tks gain --failures` 定位具体原因，而不是只有 `passthrough` 一个标签。
-- 长期运行代理时，`proxy.jsonl` 不轮转（3.5 天已 2.5MB），期望与 recall 归档一致的保留策略。
+- 长期运行代理时，`proxy.jsonl` 原先不轮转（3.5 天已 2.5MB），需要按大小轮转并限制保留时间和总量。
 
 ## 范围
 
 ### 包含
 
 1. **JSON 压缩失败后回退通用截断（P0）**
-   - `wants_json_compaction` 命中但 `compact_json_output` 未产生收益时，不再 `return` 短路，继续走 `normalize` 与 `truncate_unmatched` / `truncate_unmatched_chars`。
+   - `wants_json_compaction` 命中但 JSON 无法解析（`minify_json` 失败）时，不再 `return` 短路，继续走 `normalize` 与 `truncate_unmatched` / `truncate_unmatched_chars`。
+   - 合法 JSON 即使 minify 后没有收益，也保持现有 `json` / `passthrough` 行为，不改走通用截断，避免破坏 JSON 对象结构。
    - 合法 JSON 的 minify 与可解析数组截断行为不变；回退后的截断仍带可见省略标记与 `recall_id` 回取，归档失败回退原文并记 `recall_error`。
 2. **非 Bash MCP 工具结果压缩（P1，先评估再实施）**
    - 针对明确安全的只读查询类工具（优先 dbx 系列：`dbx_query`、`dbx_explain_query`、`dbx_execute_query`、`dbx_list_connections`）评估结构化输出压缩，例如去冗余空白、重复表头、超长行裁剪。
    - 具体保留字段与裁剪阈值需先抽样确认不影响 agent 后续引用，再写实现。
+   - 2026-12-31 评估结论：当前仓库与 sochina 本机日志没有 dbx 样本，无法确认输出是 JSON、表格还是混合文本；`dbx_execute_query` 也不能排除写操作。在缺少样本前保持普通 MCP 透传，只通过第 3 项把这类结果记为 `non_bash`。
 3. **透传归因与统计可读性（P1）**
-   - 为透传补充原因标记（如 `json/invalid`、`protected_file_body`、`upstream_truncated`），或新增独立字段写入 JSONL；不得与错误回退约定（`<compactor>/error`、`recall_failed`）冲突，旧日志读取和 `gain --failures` 的 `passthrough` 总数统计保持兼容。
+   - 透传继续把 `compactor` 记为 `passthrough`，另增独立字段 `passthrough_reason` 写入 JSONL。原因包括 `protected_file_body`、`non_bash`、`machine_readable`、`json/invalid`、`json/no_savings`、`unmatched_short`、`rtk`、`level_off`、`compound_no_gain`。不把 `40215` 写成上游截断常量；半截 JSON 归入 `json/invalid`。
+   - 不得与错误回退约定（`<compactor>/error`、`recall_failed`）冲突，旧日志读取和 `gain --failures` 的 `passthrough` 总数统计保持兼容。旧日志缺原因时按 `unspecified` 汇总。
    - `gain --failures` 文本 Top Commands 默认按主命令聚合（已有 `by_primary_command` 逻辑可复用），并补充按字符量的排序视图，避免大输出被高频短命令淹没。
 4. **无分隔符复合命令白名单（P2）**
    - 沿用 [压缩率与缓存命中率扩展优化](2026-12-29-compression-cache-hit-expansion.md) 已列的 P2 项：`cmd1; cmd2; cmd3` 仅对不含文件正文读取且可压缩段占主导的形式评估白名单切分（约 160K 字符口径），需单独确认后实施。
+   - 2026-12-31 评估结论：没有安全分隔标记时，无法从合并输出里可靠切开各段；误切会丢内容。继续保持整段按未匹配规则清理或透传，不实施白名单切分。
 5. **JSONL 日志轮转/归档（P3）**
-   - 与 recall 归档（14 天 / 500 条 / 64MB）对齐，提供日志轮转或定期归档策略，避免单文件无限增长；`tks gain` 对多文件读取保持兼容。
+   - 当前文件达到 8MB 时轮转为 `proxy.jsonl.1`、`proxy.jsonl.2` 等；归档按修改时间保留 14 天，当前文件与归档合计上限 64MB，超限删除最旧归档。不按 500 条裁剪。`tks gain` 跨当前文件和归档汇总；`--reset` 清空当前文件和全部归档。
 
 ### 不包含
 
@@ -61,18 +65,21 @@
 
 ## 验收标准
 
-- [ ] `wants_json_compaction` 命中但 JSON 解析失败时，level 4 下继续走通用截断，输出带可见省略标记与 `recall_id`，且不长于原文；`tks recall <id>` 可取回原文
-- [ ] 合法 JSON 的 `json` compactor 行为不变（minify、可解析数组截断、输出校验），相关回归测试通过
-- [ ] 上游截断的 40215 字符 JSON 输出在隔离实测中不再整块 `passthrough`
+- [x] `wants_json_compaction` 命中但 JSON 解析失败时，level 4 下继续走通用截断，输出带可见省略标记与 `recall_id`，且不长于原文；`tks recall <id>` 可取回原文
+- [x] 合法 JSON 的 `json` compactor 行为不变（minify、可解析数组截断、输出校验），相关回归测试通过
+- [x] 上游截断的 40215 字符 JSON 输出在隔离实测中不再整块 `passthrough`
 - [ ] 非 Bash 只读查询类工具（按确认后的清单）产生可量化节省，且不破坏结果表格/字段语义；未纳入清单的工具保持原文
-- [ ] 透传原因标记写入 JSONL，旧日志可正常读取；`gain --failures` 的 `total` / `passthrough` 统计与错误回退统计兼容
-- [ ] `gain --failures` 文本按主命令聚合，并能按字符量排序查看透传大头
+- [x] 透传原因标记写入 JSONL，旧日志可正常读取；`gain --failures` 的 `total` / `passthrough` 统计与错误回退统计兼容
+- [x] `gain --failures` 文本按主命令聚合，并能按字符量排序查看透传大头
 - [ ] 真实日志回归：整体压缩率、透传率、prompt cache 命中率与改动前基线对比，无缓存命中回退
-- [ ] 日志轮转/归档后 `tks gain` 能跨文件正确汇总（如实施第 5 项）
+- [x] 日志轮转/归档后 `tks gain` 能跨文件正确汇总（如实施第 5 项）
 
 ## 当前状态与实现记录
 
 - 2026-12-31：整理需求，未实现。数据来自本机 `proxy.jsonl`（2420 条请求，2026-12-28 至 12-31）与 `src/compact/registry.rs`、`src/gain.rs` 静态核对；40215 字符现象已单独排查，见本文件背景与 [压缩率与缓存命中率扩展优化](2026-12-29-compression-cache-hit-expansion.md)。
+- 2026-12-31：实现第 1 项。`compact_unmatched` 仅在 `minify_json` 成功时走 JSON 压缩；解析失败则回退未匹配清理/截断。合法 JSON 的 minify、数组截断和“无收益则透传”保持不变。第 2–5 项仍待确认或未做。对应测试已写入 `src/compact/tests.rs` 和 `src/proxy/tests.rs`。
+- 2026-12-31：实现第 3 项。JSONL 增加 `passthrough_reason`，`compactor` 仍为 `passthrough`；`tks gain --failures` 增加按字符量排序和按原因分组。第 2 项因缺少 dbx 样本且不能排除写操作，继续 MCP 透传。第 4 项因无标记无法可靠切分，继续整段未匹配清理。第 5 项未做。对应测试已写入 `src/compact/tests.rs`、`src/proxy/tests.rs`、`src/telemetry.rs` 和 `tests/gain_cli.rs`。
+- 2026-12-31：实现第 5 项。`proxy.jsonl` 按 8MB 轮转，归档保留 14 天、合计上限 64MB，不按 500 条裁剪。`tks gain` 跨文件汇总，`--reset` 清空当前文件和归档。对应测试已写入 `tests/gain_cli.rs` 和 `tests/jsonl_rotation.rs`。
 
 ---
 

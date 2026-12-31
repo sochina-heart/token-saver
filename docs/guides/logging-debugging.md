@@ -1,8 +1,8 @@
 # 日志与调试
 
-- JSONL 记录：默认写入 `~/.cache/token-saver/proxy.jsonl`（Unix 目录 0700、文件 0600）。当轮请求处理了至少一条工具结果，或者该会话正处于 prompt cache 熔断透传，并且上游发送成功后才会追加。健康检查、没有工具结果且未熔断的请求不会写入。文件不轮转，也不限制大小。
-- 记录内容：每行保存请求元数据和工具摘要，不保存原始或压缩后的工具正文。有 `cwd` 时会写入该字段；`turn_index` 为 0、空的 `file_path`、缺失的 `read_range` 会省略。响应流结束后还会从上游 usage 写入 `prompt_tokens`、`cached_tokens`、`cache_hit_pct`（无 usage 或旧记录时省略）。本轮若改写了请求，会写入 `rewritten` 和 `rewrite_saved_chars`；历史冻结、熔断透传、低于改写阈值、改写失败分别记为 `history_frozen`、`cache_bypassed`、`below_threshold`、`rewrite_failed`。这些新字段在旧日志里缺省为未设置。
-- 节省统计：`token-saver gain` 或短别名 `tks gain`。`tks gain --project` 只统计当前项目目录；没有 `cwd` 的旧记录不会算进去。token 数按字节数除以 4 估算。`tks gain --failures` 展示透传与错误回退（`<compactor>/error`、`recall_failed`）统计，文本 Top Commands 按去掉 `cd` 前缀后的主命令聚合。`tks gain --reset` 会清空上述 JSONL 文件；非交互环境需加 `--yes`。
+- JSONL 记录：默认写入 `~/.cache/token-saver/proxy.jsonl`（Unix 目录 0700、文件 0600）。当轮请求处理了至少一条工具结果，或者该会话正处于 prompt cache 熔断透传，并且上游发送成功后才会追加。健康检查、没有工具结果且未熔断的请求不会写入。当前文件达到 8MB 时轮转为 `proxy.jsonl.1`、`proxy.jsonl.2` 等；归档按修改时间保留 14 天，当前文件与归档合计超过 64MB 时删除最旧归档。日志不按条数裁剪。
+- 记录内容：每行保存请求元数据和工具摘要，不保存原始或压缩后的工具正文。有 `cwd` 时会写入该字段；`turn_index` 为 0、空的 `file_path`、缺失的 `read_range` 会省略。透传结果会写入 `passthrough_reason`（如 `protected_file_body`、`json/invalid`、`non_bash`、`unmatched_short`）；旧日志缺这个字段时仍可读取。响应流结束后还会从上游 usage 写入 `prompt_tokens`、`cached_tokens`、`cache_hit_pct`（无 usage 或旧记录时省略）。本轮若改写了请求，会写入 `rewritten` 和 `rewrite_saved_chars`；历史冻结、熔断透传、低于改写阈值、改写失败分别记为 `history_frozen`、`cache_bypassed`、`below_threshold`、`rewrite_failed`。这些新字段在旧日志里缺省为未设置。
+- 节省统计：`token-saver gain` 或短别名 `tks gain`。`tks gain --project` 只统计当前项目目录；没有 `cwd` 的旧记录不会算进去。token 数按字节数除以 4 估算。`tks gain --failures` 展示透传与错误回退（`<compactor>/error`、`recall_failed`）统计，文本 Top Commands 按去掉 `cd` 前缀后的主命令聚合，并补充按原始字符量排序和按 `passthrough_reason` 分组。`compactor` 仍记为 `passthrough`，透传总数口径不变。`tks gain` 会汇总当前文件和轮转归档。`tks gain --reset` 会清空当前 JSONL 和全部归档；非交互环境需加 `--yes`。
 - 健康检查：`GET /health`。
 - 调试转储：使用 `--dump-compacted <dir>` 或配置 `dump_dir` 后（Unix 目录 0700、文件 0600），当轮每次工具调用会生成：
   - `<name>.orig.txt`

@@ -49,16 +49,16 @@ tks gain --format csv
 | `-t`, `--tier <TIER>` | 配额档位：`pro` / `5x` / `20x`，默认 `20x` |
 | `-d` / `-w` / `-m` / `-a` | 按日 / 周 / 月分别展示，或一次展示全部 |
 | `-f`, `--format <FORMAT>` | 输出格式：`text` / `json` / `csv`，默认 `text` |
-| `-F`, `--failures` | 显示透传（未压缩）及错误回退（`<compactor>/error`、`recall_failed`）的工具结果统计。文本里的 Top Commands 按去掉 `cd` 前缀后的主命令聚合；`--all-commands` 列出全部分组 |
+| `-F`, `--failures` | 显示透传（未压缩）及错误回退（`<compactor>/error`、`recall_failed`）的工具结果统计。文本里的 Top Commands 按去掉 `cd` 前缀后的主命令聚合，并给出按字符量排序和透传原因分组；`--all-commands` 列出全部分组 |
 | `--all-commands` | 配合 `--failures` 输出完整主命令分组，不再只显示前 10 条 |
 | `--by-method` / `--by-rule` / `--by-layer` | 按压缩器名（`compactor`）或工具名（`tool_name`）分组汇总 |
-| `--reset` | 清空 `proxy.jsonl`；非交互环境需同时传 `--yes` |
+| `--reset` | 清空 `proxy.jsonl` 及轮转归档；非交互环境需同时传 `--yes` |
 | `--watch` | 终端里每 2 秒刷新；非终端自动退回静态文本视图 |
 | `--text` | 配合 `--watch` 强制静态文本视图 |
 
 `--recalls`、`--by-pipeline`、`--pipeline`、`--shadow` 属于 RTK 专属能力，传入时会明确报错退出。
 
-当轮请求带有工具结果，并且上游发送成功后，代理会向 `~/.cache/token-saver/proxy.jsonl` 追加一行记录。健康检查、没有工具结果的请求不会写入。只有当前轮新到达的工具输出会被压缩，历史轮次已经出现过的工具输出按原字节透传，避免改变前缀字节破坏 prompt cache。`tks gain` 会汇总总节省量和各命令节省比例；token 数按字节数除以 4 估算，百分比是工具输出的字符比例。`tks gain` 还会根据上游响应 usage 展示 `Prompt cache hit`（缓存命中量 / prompt 总量）。这个命中率包含首轮，以及后续轮次里新工具输出带来的增量；`--format json` 的汇总含 `prompt_tokens`、`cached_tokens`、`cache_hit_pct`，以及 `rewritten_requests`、`cache_bypassed_requests`、`below_threshold_requests`、`rewrite_failed_requests`、`history_frozen_requests`。`tks gain --failures --format json` 仍保留原有 `by_command`，并新增 `by_primary_command`。`tks gain --project` 只统计当前目录及其子目录里记下的请求。旧记录如果没有 `cwd`，不会进入项目范围；这时命令会说明这些记录不能计入 `--project`，而不是显示成完全没有日志。
+当轮请求带有工具结果，并且上游发送成功后，代理会向 `~/.cache/token-saver/proxy.jsonl` 追加一行记录。当前文件达到 8MB 时轮转为 `proxy.jsonl.1` 等归档；归档保留 14 天，合计超过 64MB 时删除最旧归档。`tks gain` 会读取当前文件和这些归档。健康检查、没有工具结果的请求不会写入。只有当前轮新到达的工具输出会被压缩，历史轮次已经出现过的工具输出按原字节透传，避免改变前缀字节破坏 prompt cache。`tks gain` 会汇总总节省量和各命令节省比例；token 数按字节数除以 4 估算，百分比是工具输出的字符比例。`tks gain` 还会根据上游响应 usage 展示 `Prompt cache hit`（缓存命中量 / prompt 总量）。这个命中率包含首轮，以及后续轮次里新工具输出带来的增量；`--format json` 的汇总含 `prompt_tokens`、`cached_tokens`、`cache_hit_pct`，以及 `rewritten_requests`、`cache_bypassed_requests`、`below_threshold_requests`、`rewrite_failed_requests`、`history_frozen_requests`。`tks gain --failures --format json` 仍保留原有 `by_command`，并包含 `by_primary_command`、`by_primary_command_chars` 和 `by_reason`。`tks gain --project` 只统计当前目录及其子目录里记下的请求。旧记录如果没有 `cwd`，不会进入项目范围；这时命令会说明这些记录不能计入 `--project`，而不是显示成完全没有日志。
 
 也可以继续用 `jq` 查看单次记录：
 
