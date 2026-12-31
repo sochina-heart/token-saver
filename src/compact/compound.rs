@@ -1,6 +1,11 @@
 use super::match_cmd::{invocation_argv, invokes_rtk, program_name, shell_split};
 
 /// Parsed compound command split around `echo` dash/equals marker separators.
+///
+/// Each `commands` entry is one marker-delimited group. A group with a single
+/// command keeps that command text; a group with consecutive commands is joined
+/// so later matching treats the mixed output as unmatched rather than guessing
+/// a second split.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CompoundPlan {
     pub commands: Vec<String>,
@@ -31,23 +36,36 @@ pub fn parse_compound_command(cmd: &str) -> Option<CompoundPlan> {
 
     let mut commands = Vec::new();
     let mut markers = Vec::new();
+    let mut group: Vec<String> = Vec::new();
     for (idx, seg) in segments.iter().enumerate() {
         if let Some(marker) = echo_marker(&seg.text) {
-            if idx == 0 || idx + 1 == segments.len() || idx % 2 == 0 {
+            // Markers cannot lead, trail, or sit next to another marker.
+            if idx == 0 || group.is_empty() {
                 return None;
             }
+            commands.push(join_command_group(&group));
+            group.clear();
             markers.push(marker);
         } else {
-            if idx % 2 == 1 {
-                return None;
-            }
-            commands.push(seg.text.clone());
+            group.push(seg.text.clone());
         }
     }
-    if markers.is_empty() || commands.len() != markers.len() + 1 {
+    if markers.is_empty() || group.is_empty() {
+        return None;
+    }
+    commands.push(join_command_group(&group));
+    if commands.len() != markers.len() + 1 {
         return None;
     }
     Some(CompoundPlan { commands, markers })
+}
+
+fn join_command_group(group: &[String]) -> String {
+    if group.len() == 1 {
+        group[0].clone()
+    } else {
+        group.join("; ")
+    }
 }
 
 /// True when any top-level command segment invokes `rtk`.
@@ -314,6 +332,20 @@ mod tests {
             parse_compound_command("git status\necho ---\nls -la\necho ===\nmvn test").unwrap();
         assert_eq!(plan.commands.len(), 3);
         assert_eq!(plan.markers, vec!["---", "==="]);
+    }
+
+    #[test]
+    fn parses_trailing_consecutive_commands() {
+        let plan = parse_compound_command("git status; echo ---; ls -la; pwd").unwrap();
+        assert_eq!(plan.markers, vec!["---"]);
+        assert_eq!(plan.commands, vec!["git status", "ls -la; pwd"]);
+    }
+
+    #[test]
+    fn parses_leading_consecutive_commands() {
+        let plan = parse_compound_command("git status; ls -la; echo ---; pwd").unwrap();
+        assert_eq!(plan.markers, vec!["---"]);
+        assert_eq!(plan.commands, vec!["git status; ls -la", "pwd"]);
     }
 
     #[test]

@@ -3,11 +3,11 @@
 - **状态**：已实现（2026-12-28；第 2 项按默认排除 JSON / 机器可读输出）
 - **优先级**：P1（第 1 项）、P2（第 2–4 项）
 - **实现位置**：`src/compact/compound.rs`、`src/compact/level.rs`、`src/compact/registry.rs`、`src/compact/compact_more.rs`、`src/telemetry.rs`、`src/proxy/proxy.rs`、`src/gain.rs`
-- **数据依据**：2026-12-28 09:57–13:45 本机 `proxy.jsonl` 分析（446 条请求、728 个工具结果、565 条透传）
+- **数据依据**：2026-12-28 09:57–13:45 另一公司机器的 `proxy.jsonl` 分析（446 条请求、728 个工具结果、565 条透传）。sochina 本机日志不含该时间窗
 
 ## 背景与目标
 
-当前本机累计压缩 86.9K tokens（10.3%），但 565 条透传（合计约 2.58M 原始字符）里存在明显可优化缺口：
+该样本机器累计压缩 86.9K tokens（10.3%），但 565 条透传（合计约 2.58M 原始字符）里存在明显可优化缺口：
 
 - **带分隔符的复合命令未切开**：326 条（约 1.67M 字符，占透传字符约 65%）。`echo_marker` 只认 `---` 和 `===` 两个字面量，实际大量命令使用带标签的变体：`echo ===GBK2`、`echo '=== borrowAudit'`、`echo '--- repo status'`、`echo ====`、`echo '=== OPS ==='`、`echo '=== updateBatchIds ==='`。其中 277 条（约 1.27M 字符）包含 `grep` / `rg` / `ls` / `git` / `find` 等已有压缩器的段。
 - **连带保护放大**：`protects_file_body` 发现复合命令里任一段是 `cat` / `sed` / `nl` / `head` 读文件就整段透传，导致同一条命令里的 `grep` / `rg` 段也被一起放弃压缩。
@@ -51,7 +51,7 @@
 - 不做无分隔符复合命令的任意切分（`cmd1; cmd2; cmd3` 仍整段透传；级别 3/4 按未匹配规则清理）。
 - 不改变命令执行内容、历史冻结策略、改写阈值与会话熔断策略。
 - 第 2 项未确认前不默认压缩/截断普通 JSON 业务结果。
-- 严格 `---` / `===` 的尾部连续命令段（14 条 / 29K 字符）列为可选扩展，收益较小，不阻塞第 1 项。
+- 严格 `---` / `===` 的尾部连续命令段（14 条 / 29K 字符）列为可选扩展，收益较小，不阻塞第 1 项。2026-12-29 已按标记分组实现，见 [带标记复合命令的连续命令段](2026-12-29-compound-trailing-commands.md)。
 
 ## 验收标准
 
@@ -66,9 +66,10 @@
 
 ## 当前状态与实现记录
 
-- 2026-12-28：整理需求，未实现。数据来自本机当日 `proxy.jsonl` 分析；第 2–4 项待确认范围后实施。
+- 2026-12-28：整理需求，未实现。数据来自另一公司机器当日 `proxy.jsonl` 分析；第 2–4 项待确认范围后实施。sochina 本机日志不能用来复核该样本。
 - 2026-12-28：按默认范围实现。带标签 marker 按 `---` / `===` 前缀加安全字面量切分；级别 4 对未匹配少行超长 Bash 输出按字符截断，JSON / `--output json` 透传；JSONL 增加改写、冻结、熔断、阈值字段，熔断请求也会落盘；`gain --failures` 文本按主命令聚合，JSON 保留 `by_command` 并新增 `by_primary_command`。对应测试已写入 `src/compact/tests.rs`、`src/compact/compound.rs`、`src/proxy/tests.rs`、`src/telemetry.rs`、`src/gain.rs` 和 `tests/gain_cli.rs`。
 - 2026-12-29：补充分析见 [压缩率与缓存命中率扩展优化](2026-12-29-compression-cache-hit-expansion.md)（JSON 无损压缩、命令匹配归一化、缓存命中稳定性）。
+- 2026-12-29：带标记但含连续命令的形式改为按标记分组切开，见 [带标记复合命令的连续命令段](2026-12-29-compound-trailing-commands.md)。
 
 ---
 
