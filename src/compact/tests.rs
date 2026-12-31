@@ -5765,3 +5765,147 @@ fn level_four_info_few_line_logs_still_char_truncate() {
     assert!(res.output.starts_with("[INFO] "), "{}", res.output);
     assert!(res.output.len() <= raw.len());
 }
+
+fn compact_tool_at(
+    level: i64,
+    tool: &str,
+    input: serde_json::Value,
+    raw: &str,
+) -> crate::compact::CompactResult {
+    registry_at(level).compact(tool, input.as_object().unwrap(), raw)
+}
+
+fn truncated_json_payload(prefix: &str, len: usize) -> String {
+    let mut raw = prefix.to_string();
+    while raw.len() < len {
+        raw.push_str("\"k\":\"vvvvvvvvvv\",");
+    }
+    raw.truncate(len);
+    assert_eq!(raw.len(), len);
+    assert!(
+        serde_json::from_str::<serde_json::Value>(raw.trim()).is_err(),
+        "fixture must stay invalid JSON"
+    );
+    raw
+}
+
+#[test]
+fn level_four_truncated_json_object_falls_back_to_char_truncate() {
+    let raw = truncated_json_payload("{\"rows\":[", 40215);
+    let res = compact_at(4, "python3 dump_payload.py --output json", &raw);
+    assert_eq!(res.compactor_name, "truncate", "{}", res.output);
+    assert!(res.changed);
+    assert!(
+        res.output.contains("... omitted ") && res.output.contains(" chars ..."),
+        "{}",
+        res.output
+    );
+    assert!(res.output.len() <= raw.len());
+    assert!(res.passthrough_reason.is_empty());
+}
+
+#[test]
+fn level_four_truncated_json_array_falls_back_to_char_truncate() {
+    let raw = truncated_json_payload("[{\"id\":1},", 4500);
+    let res = compact_at(4, "python3 dump_payload.py --output json", &raw);
+    assert_eq!(res.compactor_name, "truncate", "{}", res.output);
+    assert!(
+        res.output.contains("... omitted ") && res.output.contains(" chars ..."),
+        "{}",
+        res.output
+    );
+    assert!(res.output.len() <= raw.len());
+}
+
+#[test]
+fn level_four_output_json_plain_log_falls_back_to_unmatched_truncate() {
+    let raw = long_single_line('x', 4500);
+    let res = compact_at(4, "python3 dump_payload.py --output json", &raw);
+    assert_eq!(res.compactor_name, "truncate", "{}", res.output);
+    assert!(
+        res.output.contains("... omitted ") && res.output.contains(" chars ..."),
+        "{}",
+        res.output
+    );
+    assert!(res.output.len() <= raw.len());
+}
+
+#[test]
+fn level_two_truncated_json_stays_passthrough() {
+    let raw = truncated_json_payload("{\"rows\":[", 40215);
+    let res = compact_at(2, "python3 dump_payload.py --output json", &raw);
+    assert_eq!(res.compactor_name, "passthrough");
+    assert_eq!(res.output, raw);
+    assert!(!res.changed);
+    assert_eq!(res.passthrough_reason, "json/invalid");
+}
+
+#[test]
+fn cat_and_rtk_truncated_json_stay_passthrough() {
+    let raw = truncated_json_payload("{\"rows\":[", 4500);
+    for cmd in ["cat data.json", "rtk python3 dump_payload.py --output json"] {
+        let res = compact_at(4, cmd, &raw);
+        assert_eq!(res.compactor_name, "passthrough", "cmd {}", cmd);
+        assert_eq!(res.output, raw, "cmd {}", cmd);
+        assert!(!res.changed, "cmd {}", cmd);
+    }
+    assert_eq!(
+        compact_at(4, "cat data.json", &raw).passthrough_reason,
+        "protected_file_body"
+    );
+    assert_eq!(
+        compact_at(4, "rtk python3 dump_payload.py --output json", &raw).passthrough_reason,
+        "rtk"
+    );
+}
+
+#[test]
+fn passthrough_reasons_cover_protection_and_machine_readable_cases() {
+    let body = "file body\n";
+    assert_eq!(
+        compact_at(2, "cat README.md", body).passthrough_reason,
+        "protected_file_body"
+    );
+    assert_eq!(
+        compact_tool_at(2, "Read", json!({"file_path": "a.rs"}), body).passthrough_reason,
+        "protected_file_body"
+    );
+    for tool in ["apply_patch", "mcp__memory__search"] {
+        let res = compact_tool_at(2, tool, json!({"input": "x"}), body);
+        assert_eq!(res.compactor_name, "passthrough", "tool {}", tool);
+        assert_eq!(res.passthrough_reason, "non_bash", "tool {}", tool);
+    }
+    for (cmd, raw) in [
+        (
+            "git status --porcelain",
+            " M src/main.rs\n?? docs/testing/pending.md\n",
+        ),
+        (
+            "git diff --stat",
+            " src/main.rs | 2 +-\n 1 file changed, 1 insertion(+), 1 deletion(-)\n",
+        ),
+        (
+            "mycli dump --output yaml",
+            "apiVersion: v1\nkind: ConfigMap\n",
+        ),
+    ] {
+        let res = compact_at(2, cmd, raw);
+        assert_eq!(res.compactor_name, "passthrough", "cmd {}", cmd);
+        assert_eq!(res.passthrough_reason, "machine_readable", "cmd {}", cmd);
+    }
+    assert_eq!(
+        compact_at(2, "rtk git status", "On branch main\n").passthrough_reason,
+        "rtk"
+    );
+    assert_eq!(
+        compact_at(0, "git status", "On branch main\n").passthrough_reason,
+        "level_off"
+    );
+    let compact_json = "{\"z\":1,\"a\":1e2,\"nested\":{\"b\":true}}\n";
+    let json_res = compact_at(4, unmatched_json_cmd(), compact_json);
+    assert_eq!(json_res.compactor_name, "passthrough");
+    assert_eq!(json_res.passthrough_reason, "json/no_savings");
+    let short = compact_at(2, "echo hi", "hi\n");
+    assert_eq!(short.compactor_name, "passthrough");
+    assert_eq!(short.passthrough_reason, "unmatched_short");
+}

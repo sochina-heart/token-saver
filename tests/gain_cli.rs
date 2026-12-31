@@ -101,6 +101,20 @@ fn result(
     })
 }
 
+fn result_with_reason(
+    id: &str,
+    tool: &str,
+    input: &str,
+    original: usize,
+    compacted: usize,
+    compactor: &str,
+    reason: &str,
+) -> Value {
+    let mut value = result(id, tool, input, original, compacted, compactor);
+    value["passthrough_reason"] = json!(reason);
+    value
+}
+
 fn run_cmd(bin: &Path, home: &Path, args: &[&str], cwd: Option<&Path>) -> Output {
     // Copying a binary while other tests fork/spawn can briefly trigger
     // ExecutableFileBusy on Linux (a forked child inherits the write fd).
@@ -1646,6 +1660,184 @@ fn gain_failures_all_commands_lists_every_primary_group() {
     for i in 0..12 {
         assert!(all_section.contains(&format!("tool{i:02}")), "{}", all);
     }
+}
+
+#[test]
+fn gain_failures_groups_by_chars_and_reason() {
+    let home = temp_home("failures-chars-reason");
+    let now = Local::now().timestamp();
+    write_log_lines(
+        &home,
+        &[entry_json(
+            now,
+            "/w",
+            vec![
+                result_with_reason(
+                    "r1",
+                    "Bash",
+                    "echo hi",
+                    40,
+                    40,
+                    "passthrough",
+                    "unmatched_short",
+                ),
+                result_with_reason(
+                    "r2",
+                    "Bash",
+                    "echo hi",
+                    40,
+                    40,
+                    "passthrough",
+                    "unmatched_short",
+                ),
+                result_with_reason(
+                    "r3",
+                    "Bash",
+                    "echo hi",
+                    40,
+                    40,
+                    "passthrough",
+                    "unmatched_short",
+                ),
+                result_with_reason(
+                    "r4",
+                    "Bash",
+                    "python3 dump_payload.py --output json",
+                    40000,
+                    40000,
+                    "passthrough",
+                    "json/invalid",
+                ),
+                result("r5", "Bash", "git diff", 100, 100, "passthrough"),
+                result("r6", "Bash", "git status", 400, 100, "git_status/error"),
+            ],
+        )],
+    );
+
+    let text = stdout_of(&run_gain(&home, &["--failures"]));
+    let freq = text
+        .split("Top Commands (by chars)")
+        .next()
+        .expect("frequency section");
+    let chars = text
+        .split("Top Commands (by chars)")
+        .nth(1)
+        .and_then(|rest| rest.split("By Reason").next())
+        .expect("chars section");
+    let reasons = text
+        .split("By Reason")
+        .nth(1)
+        .and_then(|rest| rest.split("Recent Passthrough").next())
+        .expect("reason section");
+    assert!(
+        freq.find("echo hi").unwrap() < freq.find("python3").unwrap(),
+        "{}",
+        text
+    );
+    assert!(
+        chars.find("python3").unwrap() < chars.find("echo hi").unwrap(),
+        "{}",
+        text
+    );
+    assert!(reasons.contains("unmatched_short"), "{}", text);
+    assert!(reasons.contains("json/invalid"), "{}", text);
+    assert!(reasons.contains("unspecified"), "{}", text);
+    assert!(!reasons.contains("git_status/error"), "{}", text);
+
+    let parsed: Value = serde_json::from_str(&stdout_of(&run_gain(
+        &home,
+        &["--failures", "--format", "json"],
+    )))
+    .unwrap();
+    assert_eq!(parsed["total"], 5);
+    assert!(!parsed["by_command"].as_array().unwrap().is_empty());
+    assert!(!parsed["by_primary_command"].as_array().unwrap().is_empty());
+    let by_chars = parsed["by_primary_command_chars"].as_array().unwrap();
+    assert_eq!(by_chars[0]["name"], "python3");
+    assert_eq!(by_chars[0]["original_chars"], 40000);
+    let by_reason = parsed["by_reason"].as_array().unwrap();
+    assert!(
+        by_reason
+            .iter()
+            .any(|row| row["name"] == "unmatched_short" && row["count"] == 3),
+        "{}",
+        parsed
+    );
+    assert!(
+        by_reason
+            .iter()
+            .any(|row| row["name"] == "json/invalid" && row["count"] == 1),
+        "{}",
+        parsed
+    );
+    assert!(
+        by_reason
+            .iter()
+            .any(|row| row["name"] == "unspecified" && row["count"] == 1),
+        "{}",
+        parsed
+    );
+    assert_eq!(parsed["error_fallback_total"], 1);
+}
+
+#[test]
+fn gain_reads_current_log_and_rotated_archives() {
+    let home = temp_home("gain-archives");
+    let now = Local::now().timestamp();
+    write_log_lines(
+        &home,
+        &[entry_json(
+            now,
+            "/w",
+            vec![result("cur", "Bash", "git status", 400, 100, "git_status")],
+        )],
+    );
+    let archive = home.join(".cache/token-saver/proxy.jsonl.1");
+    std::fs::write(
+        &archive,
+        format!(
+            "{}\n",
+            entry_json(
+                now,
+                "/w",
+                vec![result("arc", "Bash", "git diff", 200, 50, "git_diff")],
+            )
+        ),
+    )
+    .unwrap();
+
+    let parsed: Value =
+        serde_json::from_str(&stdout_of(&run_gain(&home, &["--format", "json"]))).unwrap();
+    assert_eq!(parsed["summary"]["total_commands"], 2);
+}
+
+#[test]
+fn gain_reset_clears_current_log_and_archives() {
+    let home = temp_home("reset-archives");
+    let now = Local::now().timestamp();
+    write_log_lines(
+        &home,
+        &[entry_json(
+            now,
+            "/w",
+            vec![result("cur", "Bash", "git status", 400, 100, "git_status")],
+        )],
+    );
+    let dir = home.join(".cache/token-saver");
+    std::fs::write(dir.join("proxy.jsonl.1"), "{}\n").unwrap();
+    std::fs::write(dir.join("proxy.jsonl.2"), "{}\n").unwrap();
+
+    let reset = run_gain(&home, &["--reset", "--yes"]);
+    assert_ok(&reset);
+    assert_eq!(
+        std::fs::read_to_string(dir.join("proxy.jsonl")).unwrap(),
+        ""
+    );
+    assert!(!dir.join("proxy.jsonl.1").exists());
+    assert!(!dir.join("proxy.jsonl.2").exists());
+    let parsed: Value =
+        serde_json::from_str(&stdout_of(&run_gain(&home, &["--format", "json"]))).unwrap();
+    assert_eq!(parsed["summary"]["total_commands"], 0);
 }
 
 #[test]

@@ -2541,6 +2541,87 @@ fn json_truncation_records_recall_id_without_hint_line() {
     serde_json::from_str::<Value>(compacted.trim()).unwrap();
 }
 
+fn truncated_json_object_40215() -> String {
+    let mut raw = String::from("{\"rows\":[");
+    while raw.len() < 40215 {
+        raw.push_str("\"k\":\"vvvvvvvvvv\",");
+    }
+    raw.truncate(40215);
+    raw
+}
+
+#[test]
+fn truncated_json_fallback_records_recall_id_and_omission_marker() {
+    let p = new_test_proxy_at_level("https://example.com", 4);
+    let raw = truncated_json_object_40215();
+    assert!(serde_json::from_str::<Value>(raw.trim()).is_err());
+    let body = build_responses_request_body(
+        "call_invalid_json",
+        "function_call",
+        "exec_command",
+        r#"{"cmd":"python3 dump_payload.py --output json"}"#,
+        &raw,
+    );
+    let (out, entry) = p.process_request(&body, "POST", "/v1/responses", "application/json");
+    let entry = entry.expect("entry");
+    let tr = &entry.tool_results[0];
+    assert_eq!(tr.compactor, "truncate");
+    assert!(tr.passthrough_reason.is_empty());
+    assert!(!tr.recall_id.is_empty());
+    assert_eq!(crate::recall::load(&tr.recall_id).unwrap(), raw);
+    let compacted = responses_output_text(&out);
+    assert!(
+        compacted.contains("... omitted ") && compacted.contains(" chars ..."),
+        "{}",
+        compacted
+    );
+    assert!(compacted.len() <= raw.len());
+}
+
+#[test]
+fn passthrough_jsonl_records_reason_and_error_fallback_does_not() {
+    let p = new_test_proxy("https://example.com");
+    let body = build_responses_request_body(
+        "call_cat",
+        "function_call",
+        "exec_command",
+        r#"{"cmd":"cat README.md"}"#,
+        "hello\n",
+    );
+    let (_, entry) = p.process_request(&body, "POST", "/v1/responses", "application/json");
+    let entry = entry.expect("entry");
+    let tr = &entry.tool_results[0];
+    assert_eq!(tr.compactor, "passthrough");
+    assert_eq!(tr.passthrough_reason, "protected_file_body");
+    let json = serde_json::to_value(tr).unwrap();
+    assert_eq!(json["passthrough_reason"], "protected_file_body");
+
+    let fail = new_test_proxy("https://example.com");
+    let raw = git_status_output();
+    let body = build_responses_request_body(
+        "call_error_reason",
+        "function_call",
+        "exec_command",
+        r#"{"cmd":"git status"}"#,
+        &raw,
+    );
+    let dir = temp_dir();
+    std::fs::create_dir_all(&dir).unwrap();
+    let blocked = dir.join("blocked-as-archive-dir");
+    std::fs::write(&blocked, "not a directory").unwrap();
+    let previous = crate::recall::set_test_dir(Some(blocked));
+    let (_, entry) = fail.process_request(&body, "POST", "/v1/responses", "application/json");
+    crate::recall::set_test_dir(previous);
+    let entry = entry.expect("entry");
+    let tr = &entry.tool_results[0];
+    assert_eq!(tr.compactor, "recall_failed");
+    assert!(tr.passthrough_reason.is_empty());
+    assert!(serde_json::to_value(tr)
+        .unwrap()
+        .get("passthrough_reason")
+        .is_none());
+}
+
 #[test]
 fn same_cwd_requests_with_different_first_user_messages_get_different_session_keys() {
     let make = |user: &str| {
