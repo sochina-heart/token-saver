@@ -1,8 +1,8 @@
 # token-saver 版本说明
 
-当前版本为 `2026.12.29.14.57.31`，对应仓库根目录 `VERSION`。
+当前版本为 `2026.12.31.14.17.31`，对应仓库根目录 `VERSION`。
 
-## 未发布
+## 2026.12.31.14.17.31
 
 - 命令要求 JSON 或输出看起来像 JSON、但正文无法解析时，不再整块透传；级别 4 下超长半截 JSON 改走未匹配截断，并保留省略标记与 `recall_id`。合法 JSON 的 minify、数组截断和无收益透传保持不变。
 - 透传结果继续把 `compactor` 记为 `passthrough`，同时写入 `passthrough_reason`。`tks gain --failures` 增加按原始字符量排序和按原因分组；旧日志缺原因时归入 `unspecified`。
