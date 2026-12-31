@@ -93,12 +93,12 @@ impl Registry {
     pub fn compact(&self, tool_name: &str, tool_input: &ToolInput, raw: &str) -> Result {
         let guarded = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if self.level.is_off() {
-                return passthrough(raw);
+                return passthrough(raw, "level_off");
             }
             if tool_name == "Bash" {
                 let cmd = super::match_cmd::extract_command_str(tool_input);
                 if super::compound::command_uses_rtk(cmd) || super::match_cmd::unwraps_to_rtk(cmd) {
-                    return passthrough(raw);
+                    return passthrough(raw, "rtk");
                 }
             }
 
@@ -158,6 +158,7 @@ impl Registry {
                         output: out,
                         compactor_name: c.name().to_string(),
                         changed,
+                        passthrough_reason: String::new(),
                     });
                 }
             }
@@ -202,25 +203,35 @@ impl Registry {
             }
         }
         if out.len() > raw.len() {
-            return Some(passthrough(raw));
+            return Some(passthrough(raw, "compound_no_gain"));
         }
         Some(Result {
             changed: changed && out != raw,
             output: out,
             compactor_name: "compound".to_string(),
+            passthrough_reason: String::new(),
         })
     }
 
     fn compact_unmatched(&self, tool_name: &str, tool_input: &ToolInput, raw: &str) -> Result {
-        if tool_name != "Bash"
-            || protects_file_body(tool_name, tool_input)
-            || git_status_keeps_raw_output(tool_name, tool_input)
+        if tool_name != "Bash" {
+            let reason = if protects_file_body(tool_name, tool_input) {
+                "protected_file_body"
+            } else {
+                "non_bash"
+            };
+            return passthrough(raw, reason);
+        }
+        if protects_file_body(tool_name, tool_input) {
+            return passthrough(raw, "protected_file_body");
+        }
+        if git_status_keeps_raw_output(tool_name, tool_input)
             || git_listing_keeps_raw_output(tool_name, tool_input)
             || keeps_yaml_output(tool_input)
         {
-            return passthrough(raw);
+            return passthrough(raw, "machine_readable");
         }
-        if wants_json_compaction(tool_input, raw) {
+        if wants_json_compaction(tool_input, raw) && minify_json(raw).is_some() {
             return compact_json_output(self.level, raw);
         }
 
@@ -247,19 +258,32 @@ impl Registry {
             }
         }
         if out.len() > raw.len() {
-            return passthrough(raw);
+            return passthrough(raw, unmatched_passthrough_reason(tool_input, raw));
         }
         Result {
             changed: out != raw,
             output: out,
             compactor_name: name.to_string(),
+            passthrough_reason: if name == "passthrough" {
+                unmatched_passthrough_reason(tool_input, raw).to_string()
+            } else {
+                String::new()
+            },
         }
+    }
+}
+
+fn unmatched_passthrough_reason(tool_input: &ToolInput, raw: &str) -> &'static str {
+    if wants_json_compaction(tool_input, raw) && minify_json(raw).is_none() {
+        "json/invalid"
+    } else {
+        "unmatched_short"
     }
 }
 
 fn compact_json_output(level: CompressionLevel, raw: &str) -> Result {
     let Some(minified) = minify_json(raw) else {
-        return passthrough(raw);
+        return passthrough(raw, "json/invalid");
     };
     let mut out = minified;
     if level.truncate_unmatched() {
@@ -268,24 +292,26 @@ fn compact_json_output(level: CompressionLevel, raw: &str) -> Result {
         }
     }
     if out.len() >= raw.len() || (out == raw) {
-        return passthrough(raw);
+        return passthrough(raw, "json/no_savings");
     }
     if !looks_like_json_text(&out) || serde_json::from_str::<serde_json::Value>(out.trim()).is_err()
     {
-        return passthrough(raw);
+        return passthrough(raw, "json/invalid");
     }
     Result {
         changed: true,
         output: out,
         compactor_name: "json".to_string(),
+        passthrough_reason: String::new(),
     }
 }
 
-fn passthrough(raw: &str) -> Result {
+fn passthrough(raw: &str, reason: &str) -> Result {
     Result {
         output: raw.to_string(),
         compactor_name: "passthrough".to_string(),
         changed: false,
+        passthrough_reason: reason.to_string(),
     }
 }
 
@@ -294,6 +320,7 @@ fn error_fallback(raw: &str, compactor: &str) -> Result {
         output: raw.to_string(),
         compactor_name: format!("{}/error", compactor),
         changed: false,
+        passthrough_reason: String::new(),
     }
 }
 
@@ -303,4 +330,5 @@ pub struct Result {
     pub output: String,
     pub compactor_name: String,
     pub changed: bool,
+    pub passthrough_reason: String,
 }

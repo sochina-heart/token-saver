@@ -1,8 +1,9 @@
 use serde::{Deserialize, Serialize};
-use std::fs::{File, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ToolResult {
@@ -44,6 +45,12 @@ pub struct ToolResult {
         skip_serializing_if = "String::is_empty"
     )]
     pub recall_error: String,
+    #[serde(
+        rename = "passthrough_reason",
+        default,
+        skip_serializing_if = "String::is_empty"
+    )]
+    pub passthrough_reason: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -169,6 +176,10 @@ fn open_private_log(path: &Path, truncate: bool) -> std::io::Result<File> {
     Ok(file)
 }
 
+const ROTATE_BYTES: u64 = 8 * 1024 * 1024;
+const MAX_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
+const MAX_AGE_SECS: u64 = 14 * 24 * 60 * 60;
+
 pub fn log_path() -> PathBuf {
     match std::env::var_os("HOME") {
         Some(home) if !home.is_empty() => PathBuf::from(home)
@@ -179,14 +190,128 @@ pub fn log_path() -> PathBuf {
     }
 }
 
-pub fn load_entries() -> Result<Vec<Entry>, String> {
-    let path = log_path();
-    let text = match std::fs::read_to_string(&path) {
+fn archive_path(index: usize) -> PathBuf {
+    let current = log_path();
+    let name = current
+        .file_name()
+        .and_then(|v| v.to_str())
+        .unwrap_or("proxy.jsonl");
+    current.with_file_name(format!("{name}.{index}"))
+}
+
+fn archive_indexes() -> Vec<usize> {
+    let current = log_path();
+    let Some(dir) = current.parent() else {
+        return Vec::new();
+    };
+    let prefix = format!(
+        "{}.",
+        current
+            .file_name()
+            .and_then(|v| v.to_str())
+            .unwrap_or("proxy.jsonl")
+    );
+    let mut indexes = Vec::new();
+    let Ok(entries) = fs::read_dir(dir) else {
+        return indexes;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some(suffix) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        if let Ok(index) = suffix.parse::<usize>() {
+            if index > 0 {
+                indexes.push(index);
+            }
+        }
+    }
+    indexes.sort_unstable();
+    indexes
+}
+
+fn log_files_oldest_first() -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = archive_indexes()
+        .into_iter()
+        .rev()
+        .map(archive_path)
+        .collect();
+    files.push(log_path());
+    files
+}
+
+fn file_size(path: &Path) -> u64 {
+    fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+fn file_age_secs(path: &Path) -> Option<u64> {
+    let modified = fs::metadata(path).ok()?.modified().ok()?;
+    let modified = modified.duration_since(UNIX_EPOCH).ok()?.as_secs();
+    let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
+    Some(now.saturating_sub(modified))
+}
+
+fn total_log_bytes() -> u64 {
+    log_files_oldest_first()
+        .iter()
+        .map(|path| file_size(path))
+        .sum()
+}
+
+fn prune_logs() {
+    for index in archive_indexes() {
+        let path = archive_path(index);
+        if file_age_secs(&path).unwrap_or(0) > MAX_AGE_SECS {
+            let _ = fs::remove_file(&path);
+        }
+    }
+    let current = log_path();
+    if current.exists() && file_age_secs(&current).unwrap_or(0) > MAX_AGE_SECS {
+        let _ = open_private_log(&current, true);
+    }
+    while total_log_bytes() > MAX_TOTAL_BYTES {
+        let Some(oldest) = archive_indexes().into_iter().max() else {
+            break;
+        };
+        if fs::remove_file(archive_path(oldest)).is_err() {
+            break;
+        }
+    }
+}
+
+fn rotate_logs() -> std::io::Result<()> {
+    let current = log_path();
+    if let Some(dir) = current.parent() {
+        ensure_private_dir(dir)?;
+    }
+    let mut indexes = archive_indexes();
+    indexes.sort_unstable();
+    for index in indexes.into_iter().rev() {
+        fs::rename(archive_path(index), archive_path(index + 1))?;
+    }
+    if current.exists() {
+        let archived = archive_path(1);
+        fs::rename(&current, &archived)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&archived, fs::Permissions::from_mode(0o600));
+        }
+    }
+    open_private_log(&current, false)?;
+    prune_logs();
+    Ok(())
+}
+
+fn read_entries_from(path: &Path, entries: &mut Vec<Entry>) -> Result<(), String> {
+    let text = match fs::read_to_string(path) {
         Ok(v) => v,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
         Err(e) => return Err(format!("cannot read {}: {}", path.display(), e)),
     };
-    let mut entries = Vec::new();
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() {
@@ -195,6 +320,14 @@ pub fn load_entries() -> Result<Vec<Entry>, String> {
         if let Ok(entry) = serde_json::from_str::<Entry>(line) {
             entries.push(entry);
         }
+    }
+    Ok(())
+}
+
+pub fn load_entries() -> Result<Vec<Entry>, String> {
+    let mut entries = Vec::new();
+    for path in log_files_oldest_first() {
+        read_entries_from(&path, &mut entries)?;
     }
     Ok(entries)
 }
@@ -205,6 +338,11 @@ pub fn reset_log() -> Result<(), String> {
         ensure_private_dir(dir).map_err(|e| format!("cannot create {}: {}", dir.display(), e))?;
     }
     open_private_log(&path, true).map_err(|e| format!("cannot reset {}: {}", path.display(), e))?;
+    for index in archive_indexes() {
+        let archive = archive_path(index);
+        fs::remove_file(&archive)
+            .map_err(|e| format!("cannot reset {}: {}", archive.display(), e))?;
+    }
     Ok(())
 }
 
@@ -234,6 +372,10 @@ impl Logger {
         if let Some(dir) = path.parent() {
             let _ = ensure_private_dir(dir);
         }
+        prune_logs();
+        if file_size(&path) >= ROTATE_BYTES {
+            let _ = rotate_logs();
+        }
 
         let file = match open_private_log(&path, false) {
             Ok(f) => Some(f),
@@ -257,12 +399,36 @@ impl Logger {
             buf.push(e.clone());
             return;
         }
+        if inner.file.is_none() {
+            inner.file = open_private_log(&log_path(), false).ok();
+        }
+        let mut wrote = false;
         if let Some(file) = inner.file.as_mut() {
             if let Ok(line) = serde_json::to_string(e) {
-                let _ = file.write_all(line.as_bytes());
-                let _ = file.write_all(b"\n");
+                wrote = file.write_all(line.as_bytes()).is_ok()
+                    && file.write_all(b"\n").is_ok()
+                    && file.flush().is_ok();
             }
         }
+        if !wrote {
+            return;
+        }
+        let current_len = inner
+            .file
+            .as_ref()
+            .and_then(|file| file.metadata().ok())
+            .map(|meta| meta.len())
+            .unwrap_or(0);
+        if current_len < ROTATE_BYTES {
+            prune_logs();
+            return;
+        }
+        inner.file = None;
+        if rotate_logs().is_err() {
+            inner.file = open_private_log(&log_path(), false).ok();
+            return;
+        }
+        inner.file = open_private_log(&log_path(), false).ok();
     }
 }
 
@@ -306,5 +472,14 @@ mod tests {
         assert!(!parsed.below_threshold);
         assert!(!parsed.rewrite_failed);
         assert_eq!(parsed.session_key, "");
+    }
+
+    #[test]
+    fn old_log_defaults_missing_passthrough_reason() {
+        let old = r#"{"ts":123,"path":"/v1/responses","tool_results":[{"tool_use_id":"a","tool_name":"Bash","input_summary":"git status","original_chars":400,"compacted_chars":100,"saving_pct":75,"compactor":"passthrough"}],"total_original_chars":400,"total_compacted_chars":400,"total_saving_pct":0,"level":2}"#;
+        let parsed: Entry = serde_json::from_str(old).unwrap();
+        assert_eq!(parsed.tool_results[0].passthrough_reason, "");
+        let value = serde_json::to_value(&parsed.tool_results[0]).unwrap();
+        assert!(value.get("passthrough_reason").is_none());
     }
 }

@@ -84,6 +84,7 @@ struct Sample {
     compacted_chars: usize,
     prompt_tokens: usize,
     cached_tokens: usize,
+    passthrough_reason: String,
 }
 
 #[derive(Clone, Debug, Default, Serialize)]
@@ -288,7 +289,7 @@ fn run_reset(yes: bool) -> i32 {
             return 2;
         }
         eprint!(
-            "This will clear {}. Continue? [y/N] ",
+            "This will clear {} and rotated archives. Continue? [y/N] ",
             telemetry::log_path().display()
         );
         let _ = io::stderr().flush();
@@ -470,8 +471,17 @@ fn samples_from_entry(entry: &Entry) -> Vec<Sample> {
             } else {
                 0
             },
+            passthrough_reason: passthrough_reason_key(tr),
         })
         .collect()
+}
+
+fn passthrough_reason_key(tr: &ToolResult) -> String {
+    if tr.passthrough_reason.is_empty() {
+        "unspecified".to_string()
+    } else {
+        tr.passthrough_reason.clone()
+    }
 }
 
 fn command_key(tr: &ToolResult) -> String {
@@ -1076,12 +1086,77 @@ fn group_failures_by_primary(args: &GainArgs) -> Result<Vec<GroupRow>, String> {
                 compacted_chars: tr.compacted_chars,
                 prompt_tokens: 0,
                 cached_tokens: 0,
+                passthrough_reason: passthrough_reason_key(tr),
             });
         }
     }
     let mut rows = group_by(&samples, |s| s.command.clone());
     rows.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
     Ok(rows)
+}
+
+#[derive(Clone, Debug, Serialize)]
+struct FailureCharRow {
+    name: String,
+    count: usize,
+    original_chars: usize,
+}
+
+fn group_failures_by_primary_chars(args: &GainArgs) -> Result<Vec<FailureCharRow>, String> {
+    let entries = telemetry::load_entries()?;
+    let scope = if args.project {
+        Some(current_project()?)
+    } else {
+        None
+    };
+    let mut map: BTreeMap<String, (usize, usize)> = BTreeMap::new();
+    for entry in entries {
+        if let Some(scope) = scope.as_deref() {
+            if !cwd_in_project(&entry.cwd, scope) {
+                continue;
+            }
+        }
+        for tr in &entry.tool_results {
+            let compactor = if tr.compactor.is_empty() {
+                "passthrough"
+            } else {
+                tr.compactor.as_str()
+            };
+            if compactor != "passthrough" {
+                continue;
+            }
+            let slot = map.entry(primary_command_key(tr)).or_insert((0, 0));
+            slot.0 += 1;
+            slot.1 += tr.original_chars;
+        }
+    }
+    let mut rows: Vec<FailureCharRow> = map
+        .into_iter()
+        .map(|(name, (count, original_chars))| FailureCharRow {
+            name,
+            count,
+            original_chars,
+        })
+        .collect();
+    rows.sort_by(|a, b| {
+        b.original_chars
+            .cmp(&a.original_chars)
+            .then_with(|| b.count.cmp(&a.count))
+            .then_with(|| a.name.cmp(&b.name))
+    });
+    Ok(rows)
+}
+
+fn group_failures_by_reason(samples: &[Sample]) -> Vec<GroupRow> {
+    let mut rows = group_by(samples, |s| {
+        if s.passthrough_reason.is_empty() {
+            "unspecified".to_string()
+        } else {
+            s.passthrough_reason.clone()
+        }
+    });
+    rows.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
+    rows
 }
 
 fn render_failures(samples: &[Sample], args: &GainArgs) -> Result<(), String> {
@@ -1098,6 +1173,8 @@ fn render_failures(samples: &[Sample], args: &GainArgs) -> Result<(), String> {
     if args.format == "json" {
         let rows = group_by(&failed, |s| s.command.clone());
         let primary_rows = group_failures_by_primary(args)?;
+        let primary_char_rows = group_failures_by_primary_chars(args)?;
+        let reason_rows = group_failures_by_reason(&failed);
         let mut error_rows = group_by(&error_fallbacks, |s| s.compactor.clone());
         error_rows.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.name.cmp(&b.name)));
         outln!(
@@ -1106,6 +1183,8 @@ fn render_failures(samples: &[Sample], args: &GainArgs) -> Result<(), String> {
                 "total": failed.len(),
                 "by_command": rows,
                 "by_primary_command": primary_rows,
+                "by_primary_command_chars": primary_char_rows,
+                "by_reason": reason_rows,
                 "error_fallback_total": error_fallbacks.len(),
                 "error_fallback_by_compactor": error_rows,
             }))
@@ -1136,11 +1215,40 @@ fn render_failures(samples: &[Sample], args: &GainArgs) -> Result<(), String> {
             outln!("  {:>4}x  {}", row.count, row.name);
         }
         outln!();
+        outln!("Top Commands (by chars)");
+        outln!("{}", "─".repeat(60));
+        let char_rows = group_failures_by_primary_chars(args)?;
+        for row in char_rows.iter().take(limit) {
+            outln!(
+                "  {:>8}c  {:>4}x  {}",
+                row.original_chars,
+                row.count,
+                row.name
+            );
+        }
+        outln!();
+        outln!("By Reason");
+        outln!("{}", "─".repeat(60));
+        for row in group_failures_by_reason(&failed)
+            .iter()
+            .take(if args.all_commands {
+                usize::MAX
+            } else {
+                TOP_COMMANDS
+            })
+        {
+            outln!("  {:>4}x  {}", row.count, row.name);
+        }
+        outln!();
         outln!("Recent Passthrough (last 10)");
         outln!("{}", "─".repeat(60));
         let start = failed.len().saturating_sub(HISTORY_LIMIT);
         for s in &failed[start..] {
-            outln!("  {}", s.command);
+            if s.passthrough_reason.is_empty() || s.passthrough_reason == "unspecified" {
+                outln!("  {}", s.command);
+            } else {
+                outln!("  {}  [{}]", s.command, s.passthrough_reason);
+            }
         }
         outln!();
     } else {
@@ -1415,6 +1523,7 @@ mod tests {
             read_range: None,
             recall_id: String::new(),
             recall_error: String::new(),
+            passthrough_reason: String::new(),
         }
     }
 
@@ -1428,6 +1537,7 @@ mod tests {
             compacted_chars: comp,
             prompt_tokens: 0,
             cached_tokens: 0,
+            passthrough_reason: String::new(),
         }
     }
 

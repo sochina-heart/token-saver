@@ -483,7 +483,7 @@ impl Proxy {
                     }
                 }
             }
-            entry.tool_results.push(telemetry_for_final(
+            let mut tr = telemetry_for_final(
                 &tool_use_id,
                 tu,
                 &raw,
@@ -491,7 +491,11 @@ impl Proxy {
                 compactor,
                 &recall_id,
                 &recall_error,
-            ));
+            );
+            if compactor == "passthrough" {
+                tr.passthrough_reason = result.passthrough_reason.clone();
+            }
+            entry.tool_results.push(tr);
             dump_artifact(self, &tool_use_id, tu, &raw, &final_out, compactor);
         }
         modified
@@ -590,7 +594,7 @@ impl Proxy {
                     }
                 }
             }
-            entry.tool_results.push(telemetry_for_final(
+            let mut tr = telemetry_for_final(
                 &call_id,
                 tu,
                 &raw,
@@ -598,7 +602,11 @@ impl Proxy {
                 compactor,
                 &recall_id,
                 &recall_error,
-            ));
+            );
+            if compactor == "passthrough" {
+                tr.passthrough_reason = result.passthrough_reason.clone();
+            }
+            entry.tool_results.push(tr);
             dump_artifact(self, &call_id, tu, &raw, &final_out, compactor);
         }
         modified
@@ -1024,9 +1032,11 @@ pub(super) fn build_responses_tool_use_map(input: &[Value]) -> HashMap<String, T
 fn compact_tool_output(proxy: &Proxy, tu: &ToolUse, body: &str) -> crate::compact::CompactResult {
     if tu.input.get("mcp_shell").and_then(Value::as_bool) == Some(true) {
         let mut inner_name = "passthrough".to_string();
+        let mut inner_reason = String::new();
         let compacted = compact_mcp_shell_payload(body, |inner| {
             let result = proxy.cfg.registry.compact(&tu.name, &tu.input, inner);
             inner_name = result.compactor_name;
+            inner_reason = result.passthrough_reason;
             result.output
         });
         let changed = compacted != body;
@@ -1038,6 +1048,13 @@ fn compact_tool_output(proxy: &Proxy, tu: &ToolUse, body: &str) -> crate::compac
                 "passthrough".to_string()
             },
             changed,
+            passthrough_reason: if changed {
+                String::new()
+            } else if inner_reason.is_empty() {
+                "non_bash".to_string()
+            } else {
+                inner_reason
+            },
         };
     }
     proxy.cfg.registry.compact(&tu.name, &tu.input, body)
@@ -1178,6 +1195,7 @@ pub(super) fn telemetry_for_final(
         read_range: rng,
         recall_id: recall_id.to_string(),
         recall_error: recall_error.to_string(),
+        passthrough_reason: String::new(),
     }
 }
 
