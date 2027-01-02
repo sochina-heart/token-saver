@@ -317,7 +317,10 @@ impl Proxy {
         path: &str,
         content_type: &str,
     ) -> (Vec<u8>, Option<Entry>) {
-        if method != "POST" || !content_type.contains("json") {
+        let supports_tool_outputs = path.starts_with("/v1/messages")
+            || path.starts_with("/v1/chat/completions")
+            || path.starts_with("/v1/responses");
+        if method != "POST" || !content_type.contains("json") || !supports_tool_outputs {
             return (body.to_vec(), None);
         }
         let mut req: Value = match serde_json::from_slice(body) {

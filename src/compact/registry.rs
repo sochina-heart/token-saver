@@ -187,13 +187,14 @@ impl Registry {
             seg_input.insert("command".to_string(), Value::String(seg_cmd.clone()));
             let seg_ctx = Context {
                 tool_name: tool_name.to_string(),
-                tool_input: seg_input.clone(),
+                tool_input: seg_input,
                 level: self.level,
             };
-            let seg_res = match self.compact_with_known(tool_name, &seg_input, chunk, &seg_ctx) {
-                Some(res) => res,
-                None => self.compact_unmatched(tool_name, &seg_input, chunk),
-            };
+            let seg_res =
+                match self.compact_with_known(tool_name, &seg_ctx.tool_input, chunk, &seg_ctx) {
+                    Some(res) => res,
+                    None => self.compact_unmatched(tool_name, &seg_ctx.tool_input, chunk),
+                };
             if seg_res.output != *chunk {
                 changed = true;
             }
