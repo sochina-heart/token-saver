@@ -133,6 +133,7 @@ pub struct Logger {
 
 struct Inner {
     file: Option<File>,
+    file_bytes: u64,
     captured: Option<Vec<Entry>>,
 }
 
@@ -352,6 +353,7 @@ impl Logger {
         Self {
             inner: Mutex::new(Inner {
                 file: None,
+                file_bytes: 0,
                 captured: Some(Vec::new()),
             }),
         }
@@ -384,10 +386,16 @@ impl Logger {
                 None
             }
         };
+        let file_bytes = file
+            .as_ref()
+            .and_then(|f| f.metadata().ok())
+            .map(|m| m.len())
+            .unwrap_or(0);
 
         Self {
             inner: Mutex::new(Inner {
                 file,
+                file_bytes,
                 captured: None,
             }),
         }
@@ -401,34 +409,51 @@ impl Logger {
         }
         if inner.file.is_none() {
             inner.file = open_private_log(&log_path(), false).ok();
+            inner.file_bytes = inner
+                .file
+                .as_ref()
+                .and_then(|file| file.metadata().ok())
+                .map(|meta| meta.len())
+                .unwrap_or(0);
         }
         let mut wrote = false;
+        let mut line_bytes = 0u64;
         if let Some(file) = inner.file.as_mut() {
             if let Ok(line) = serde_json::to_string(e) {
+                line_bytes = line.len() as u64 + 1;
                 wrote = file.write_all(line.as_bytes()).is_ok()
                     && file.write_all(b"\n").is_ok()
                     && file.flush().is_ok();
+                if !wrote {
+                    inner.file_bytes = file.metadata().ok().map(|meta| meta.len()).unwrap_or(0);
+                }
             }
         }
         if !wrote {
             return;
         }
-        let current_len = inner
-            .file
-            .as_ref()
-            .and_then(|file| file.metadata().ok())
-            .map(|meta| meta.len())
-            .unwrap_or(0);
-        if current_len < ROTATE_BYTES {
-            prune_logs();
+        inner.file_bytes = inner.file_bytes.saturating_add(line_bytes);
+        if inner.file_bytes < ROTATE_BYTES {
             return;
         }
         inner.file = None;
         if rotate_logs().is_err() {
             inner.file = open_private_log(&log_path(), false).ok();
+            inner.file_bytes = inner
+                .file
+                .as_ref()
+                .and_then(|file| file.metadata().ok())
+                .map(|meta| meta.len())
+                .unwrap_or(0);
             return;
         }
         inner.file = open_private_log(&log_path(), false).ok();
+        inner.file_bytes = inner
+            .file
+            .as_ref()
+            .and_then(|file| file.metadata().ok())
+            .map(|meta| meta.len())
+            .unwrap_or(0);
     }
 }
 
